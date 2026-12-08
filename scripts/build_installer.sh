@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="0.3.1"
+VERSION="0.3.2"
 ARCH="$(uname -m)"
 APP_PATH="$ROOT_DIR/build/ClashAppRouter.app"
 DIST_DIR="$ROOT_DIR/dist"

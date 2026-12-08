@@ -237,7 +237,6 @@ public enum ClashConfigPatcher {
         availableProxies: Set<String>,
         selectableCandidates: [String],
         bypassLocalAndLAN: Bool,
-        externalProxyBlocks: [String: String] = [:],
         supportsProcessPathRegex: Bool = true
     ) throws -> String {
         let stripped = stripClashVergeYAML(original)
@@ -252,34 +251,12 @@ public enum ClashConfigPatcher {
 
         var lines = stripped.components(separatedBy: "\n")
 
-        // Collect any cross-subscription proxies required by enabled rules that aren't already in active YAML
-        let existingYAMLProxyNames = Set(
-            SubscriptionLoader.parseProxiesFromYAML(stripped, subscriptionUID: "_active", subscriptionName: "_active").map(\.name)
-        )
-        var injectedProxyNames: Set<String> = []
-        var proxyLines: [String] = []
-        for rule in enabledRules {
-            let target = rule.targetProxy
-            if target != "DIRECT" && target != "REJECT"
-                && !availableProxies.contains(target)
-                && !existingYAMLProxyNames.contains(target)
-                && !injectedProxyNames.contains(target) {
-                if let rawBlock = externalProxyBlocks[target] {
-                    injectedProxyNames.insert(target)
-                    proxyLines.append(contentsOf: rawBlock.components(separatedBy: "\n"))
-                }
-            }
-        }
-
-        let effectiveAvailable = availableProxies.union(injectedProxyNames)
-        let effectiveCandidates = selectableCandidates + Array(injectedProxyNames).sorted()
-
         var groupLines: [String] = [groupsBeginMarker]
         for rule in enabledRules {
             let resolved = buildGroupProxies(
                 for: rule,
-                availableProxies: effectiveAvailable,
-                selectableCandidates: effectiveCandidates
+                availableProxies: availableProxies,
+                selectableCandidates: selectableCandidates
             )
             groupLines.append("- name: \(yamlQuote(rule.groupName))")
             groupLines.append("  type: select")
@@ -302,10 +279,6 @@ public enum ClashConfigPatcher {
         }
         ruleLines.append(rulesEndMarker)
 
-        if !proxyLines.isEmpty {
-            let wrappedProxies = [proxiesBeginMarker] + proxyLines + [proxiesEndMarker]
-            lines = try insertAfterTopLevelKey(lines: lines, key: "proxies", block: wrappedProxies)
-        }
         lines = try insertAfterTopLevelKey(lines: lines, key: "proxy-groups", block: groupLines)
         lines = try insertAfterTopLevelKey(lines: lines, key: "rules", block: ruleLines)
 

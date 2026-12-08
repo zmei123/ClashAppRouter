@@ -22,7 +22,7 @@
 - **按应用 / 进程精准分流**：支持 `.app` 应用目录（通过 `PROCESS-PATH-REGEX` 完整覆盖 Electron / Chromium Helper 子进程）、精确可执行文件路径与 CLI 进程名（`PROCESS-NAME`）。
 - **每应用独立策略组（毫秒级切换）**：为每个托管应用生成专属 `AppRouter::<id>` 策略组，切换地区节点无需重载整个 Clash，仅断开该应用旧连接，不影响电脑其他软件联网。
 - **断网保护（Kill Switch）**：当订阅更新导致绑定节点下线或改名时，自动将该应用切为 `REJECT` 阻断联网并弹出提醒，严防 IP 突变导致账号风控/封号。
-- **多订阅读取 & 跨订阅选节点**：自动读取 Clash 中已有的全部订阅与流量进度，支持一键在线刷新远程订阅，并可将非当前激活订阅里的节点自动注入配置，实现多订阅混用。
+- **订阅管理 & 实时节点测速**：自动读取 Clash 中的本地订阅与流量进度，支持一键在线刷新远程订阅和全节点并发测速（应用分流使用 Clash 当前激活订阅中的节点，暂不支持跨订阅混用；如需切换订阅请直接在 Clash 客户端中切换）。
 - **本机回环 & 局域网直连保护**：前置 `127.0.0.0/8`、`::1/128`、`localhost`、`*.local` 与内网网段直连规则，保证 OAuth 本地回调与本地开发服务不受影响。
 - **原生菜单栏 + 主窗口**：顶部菜单栏快捷面板（左键切节点/开关，右键快捷菜单），关闭主窗口后自动驻留后台，点击 Dock 图标随时重新弹出。
 - **一键无损还原**：修改配置前自动按目录备份原始文件，随时可一键清除注入区块并还原 Clash 原始配置。
@@ -31,7 +31,7 @@
 
 | Clash 客户端 | 控制协议 | 订阅/节点读取 | 分流规则模式 |
 | :--- | :--- | :--- | :--- |
-| **Clash Verge Rev** | Unix Socket / HTTP | `profiles.yaml` + 远程刷新 + 跨订阅注入 | Meta (`PROCESS-PATH-REGEX`) + `Script.js` 持久化 |
+| **Clash Verge Rev** | Unix Socket / HTTP | `profiles.yaml` + 远程刷新 | Meta (`PROCESS-PATH-REGEX`) + `Script.js` 持久化 |
 | **Mihomo Party** | Unix Socket / HTTP + Secret | `profile.yaml` + `profiles/*.yaml` + 远程刷新 | Meta (`PROCESS-PATH-REGEX`) |
 | **Sparkle** | Unix Socket / HTTP + Secret | `profile.yaml` + `profiles/*.yaml` + 远程刷新 | Meta (`PROCESS-PATH-REGEX`) |
 | **ClashX Meta** | HTTP Controller + Secret | 自动扫描 `~/.config/clash/*.yaml` | Meta (`PROCESS-PATH-REGEX`) |

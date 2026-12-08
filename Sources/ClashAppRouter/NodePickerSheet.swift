@@ -8,7 +8,6 @@ struct NodePickerSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var searchText: String = ""
-    @State private var selectedSubscriptionFilter: String = "__ALL__"
     @State private var selectedRegion: ProxyRegion = .all
     @State private var hideInfoNodes: Bool = true
 
@@ -18,7 +17,7 @@ struct NodePickerSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("选择代理节点 / 地区分组")
                         .font(.title3.weight(.semibold))
-                    Text("支持直接跨订阅选择任意节点，ClashAppRouter 会自动合并注入配置")
+                    Text("当前激活订阅：\(controller.activeProfileName)（如需使用其他订阅节点，请先在 \(controller.activeClient.displayName) 中切换订阅）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -39,24 +38,8 @@ struct NodePickerSheet: View {
             Divider()
 
             VStack(spacing: 10) {
-                // Subscription filter bar
-                if !controller.subscriptions.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            subFilterPill(id: "__ALL__", title: "全部订阅 (\(controller.subscriptions.count))", isActive: false)
-                            ForEach(controller.subscriptions) { sub in
-                                subFilterPill(
-                                    id: sub.name,
-                                    title: sub.isActiveInClash ? "\(sub.name) · 当前" : "\(sub.name) (\(sub.nonInfoNodeCount))",
-                                    isActive: sub.isActiveInClash
-                                )
-                            }
-                        }
-                    }
-                }
-
                 HStack {
-                    TextField("搜索国家、城市、订阅或节点名称...", text: $searchText)
+                    TextField("搜索国家、城市或节点名称...", text: $searchText)
                         .textFieldStyle(.roundedBorder)
                     Toggle("隐藏流量/到期提示", isOn: $hideInfoNodes)
                         .toggleStyle(.checkbox)
@@ -108,10 +91,10 @@ struct NodePickerSheet: View {
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(
-                                                (node.isFromExternalSubscription ? Color.purple : Color.accentColor).opacity(0.12),
+                                                Color.accentColor.opacity(0.12),
                                                 in: Capsule()
                                             )
-                                            .foregroundStyle(node.isFromExternalSubscription ? Color.purple : Color.accentColor)
+                                            .foregroundStyle(Color.accentColor)
                                     }
                                 }
                                 HStack(spacing: 6) {
@@ -122,11 +105,6 @@ struct NodePickerSheet: View {
                                         Text("当前: \(now)")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
-                                    }
-                                    if node.isFromExternalSubscription {
-                                        Text("跨订阅节点 · 选择后自动注入")
-                                            .font(.caption2)
-                                            .foregroundStyle(.purple.opacity(0.85))
                                     }
                                 }
                             }
@@ -142,7 +120,7 @@ struct NodePickerSheet: View {
 
                     DelayBadge(delayMs: node.delayMs)
 
-                    if !node.isSpecial && !node.isGroup && !node.isInfoNode && !node.isFromExternalSubscription {
+                    if !node.isSpecial && !node.isGroup && !node.isInfoNode {
                         if controller.testingNodeNames.contains(node.name) {
                             ProgressView()
                                 .controlSize(.small)
@@ -166,53 +144,22 @@ struct NodePickerSheet: View {
         .frame(width: 720, height: 600)
     }
 
-    private func subFilterPill(id: String, title: String, isActive: Bool) -> some View {
-        let selected = selectedSubscriptionFilter == id
-        return Button {
-            selectedSubscriptionFilter = id
-        } label: {
-            HStack(spacing: 5) {
-                if isActive {
-                    Circle().fill(selected ? Color.white : Color.green).frame(width: 6, height: 6)
-                }
-                Text(title)
-                    .font(.caption.weight(.medium))
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                selected ? Color.accentColor : Color.secondary.opacity(0.12),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .foregroundStyle(selected ? Color.white : Color.primary)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var subscriptionFilteredNodes: [ProxyNode] {
+    private var visibleNodes: [ProxyNode] {
         controller.selectableProxies.filter { node in
             if hideInfoNodes && node.isInfoNode { return false }
-            if selectedSubscriptionFilter != "__ALL__" {
-                if node.isSpecial || node.isGroup {
-                    let activeName = controller.subscriptions.first(where: \.isActiveInClash)?.name
-                    if selectedSubscriptionFilter != activeName { return false }
-                } else if node.subscriptionName != selectedSubscriptionFilter {
-                    return false
-                }
-            }
             return true
         }
     }
 
     private var availableRegions: [ProxyRegion] {
-        let nodes = subscriptionFilteredNodes
+        let nodes = visibleNodes
         return ProxyRegion.allCases.filter { region in
             region == .all || nodes.contains { $0.region == region }
         }
     }
 
     private var filteredNodes: [ProxyNode] {
-        subscriptionFilteredNodes.filter { node in
+        visibleNodes.filter { node in
             if selectedRegion != .all && node.region != selectedRegion { return false }
             if !searchText.isEmpty {
                 let q = searchText

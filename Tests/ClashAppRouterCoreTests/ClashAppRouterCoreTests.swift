@@ -446,8 +446,8 @@ struct ClashAppRouterCoreTests {
         #expect(decoded.settings.customHTTPBaseURL == "http://127.0.0.1:9090")
     }
 
-    @Test("Multi-subscription loader parses all subscriptions and supports cross-subscription proxy injection")
-    func multiSubscriptionLoaderAndCrossSubPatch() throws {
+    @Test("Multi-subscription loader reads local subscriptions and patcher strips legacy proxy markers cleanly")
+    func multiSubscriptionLoaderAndLegacyProxyStrip() throws {
         let realDir = AppSettings.defaultClashVergeDataDir
         let subs = SubscriptionLoader.loadAllSubscriptions(clashVergeDataDir: realDir)
         if !subs.isEmpty {
@@ -456,7 +456,24 @@ struct ClashAppRouterCoreTests {
             #expect(totalNodes > 10)
         }
 
-        let sampleYAML = """
+        let legacyYAML = """
+        mode: rule
+        proxies:
+        # === CLASH_APP_ROUTER_PROXIES_BEGIN ===
+        - { name: 'LegacyExt-01', type: ss, server: 1.2.3.4, port: 443, cipher: aes-256-gcm, password: secret }
+        # === CLASH_APP_ROUTER_PROXIES_END ===
+        - name: ActiveNode
+          type: vless
+        proxy-groups:
+        - name: Select
+          type: select
+          proxies:
+          - ActiveNode
+        rules:
+        - MATCH,Select
+        """
+
+        let expectedClean = """
         mode: rule
         proxies:
         - name: ActiveNode
@@ -470,27 +487,24 @@ struct ClashAppRouterCoreTests {
         - MATCH,Select
         """
 
-        let extBlock = "- { name: 'ExtUS-01', type: ss, server: 1.2.3.4, port: 443, cipher: aes-256-gcm, password: secret }"
         let patched = try ClashConfigPatcher.patchClashVergeYAML(
-            original: sampleYAML,
+            original: legacyYAML,
             rules: [
                 AppRouteRule(
-                    id: "claude-ext",
+                    id: "claude-act",
                     displayName: "Claude",
                     matchMode: .appBundle,
                     matchValue: "/Applications/Claude.app",
-                    targetProxy: "ExtUS-01"
+                    targetProxy: "ActiveNode"
                 )
             ],
             availableProxies: ["ActiveNode", "Select"],
             selectableCandidates: ["Select", "ActiveNode"],
-            bypassLocalAndLAN: true,
-            externalProxyBlocks: ["ExtUS-01": extBlock]
+            bypassLocalAndLAN: true
         )
 
-        #expect(patched.contains(ClashConfigPatcher.proxiesBeginMarker))
-        #expect(patched.contains("ExtUS-01"))
-        #expect(ClashConfigPatcher.stripClashVergeYAML(patched) == sampleYAML)
+        #expect(!patched.contains("LegacyExt-01"))
+        #expect(ClashConfigPatcher.stripClashVergeYAML(patched) == expectedClean)
     }
 
     @Test("Patcher strips unmarked AppRouter groups and rules serialized by Clash Verge Script.js without duplicates")

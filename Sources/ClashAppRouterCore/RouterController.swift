@@ -57,32 +57,15 @@ public final class RouterController: ObservableObject {
             guard !node.name.hasPrefix("AppRouter::") && node.name != "GLOBAL" && node.name != "COMPATIBLE" && node.name != "PASS" else { continue }
             var enriched = node
             if !node.isGroup && !node.isSpecial {
-                enriched.subscriptionName = subscriptionNameForProxy(node.name) ?? activeSubName
-                enriched.isFromExternalSubscription = (enriched.subscriptionName != activeSubName)
+                enriched.subscriptionName = activeSubName
+                enriched.isFromExternalSubscription = false
             }
             merged[node.name] = enriched
-        }
-
-        for sub in subscriptions {
-            for entry in sub.nodes {
-                if merged[entry.name] == nil {
-                    merged[entry.name] = ProxyNode(
-                        name: entry.name,
-                        type: entry.type,
-                        now: nil,
-                        all: [],
-                        delayMs: nil,
-                        subscriptionName: sub.name,
-                        isFromExternalSubscription: !sub.isActiveInClash
-                    )
-                }
-            }
         }
 
         return merged.values.sorted { lhs, rhs in
             if lhs.isSpecial != rhs.isSpecial { return !lhs.isSpecial }
             if lhs.isGroup != rhs.isGroup { return lhs.isGroup }
-            if lhs.isFromExternalSubscription != rhs.isFromExternalSubscription { return !lhs.isFromExternalSubscription }
             if lhs.isInfoNode != rhs.isInfoNode { return !lhs.isInfoNode }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
@@ -100,22 +83,16 @@ public final class RouterController: ObservableObject {
     }
 
     public func subscriptionNameForProxy(_ proxyName: String) -> String? {
+        if let active = subscriptions.first(where: \.isActiveInClash),
+           active.nodes.contains(where: { $0.name == proxyName }) {
+            return active.name
+        }
         for sub in subscriptions {
             if sub.nodes.contains(where: { $0.name == proxyName }) {
                 return sub.name
             }
         }
         return nil
-    }
-
-    public var externalProxyBlocksByName: [String: String] {
-        var map: [String: String] = [:]
-        for sub in subscriptions where !sub.isActiveInClash {
-            for entry in sub.nodes where map[entry.name] == nil {
-                map[entry.name] = entry.rawYAMLBlock
-            }
-        }
-        return map
     }
 
     public var killSwitchedRules: [AppRouteRule] {
@@ -226,6 +203,8 @@ public final class RouterController: ObservableObject {
 
             let (v, c, p, cx) = try await (verInfo, cfg, prox, conns)
             guard !isApplying else { return }
+            let prevProxyKeys = Set(proxies.keys.filter { !$0.hasPrefix("AppRouter::") })
+            let nextProxyKeys = Set(p.keys.filter { !$0.hasPrefix("AppRouter::") })
             mihomoVersion = v.version
             isMetaKernel = v.isMeta
             tunEnabled = c.tunEnabled
@@ -233,6 +212,9 @@ public final class RouterController: ObservableObject {
             proxies = p
             connections = cx
             isConnected = true
+            if prevProxyKeys != nextProxyKeys {
+                refreshSubscriptionsFromDisk()
+            }
             if lastError?.hasPrefix("未找到 Mihomo") == true || lastError?.hasPrefix("无法连接到") == true {
                 lastError = nil
             }
@@ -441,7 +423,6 @@ public final class RouterController: ObservableObject {
                 availableProxies: available,
                 selectableCandidates: selectableCandidateNames,
                 bypassLocalAndLAN: settings.bypassLocalAndLAN,
-                externalProxyBlocks: externalProxyBlocksByName,
                 supportsProcessPathRegex: isMetaKernel
             )
 
@@ -598,7 +579,7 @@ public final class RouterController: ObservableObject {
         }
 
         let targets = selectableProxies
-            .filter { !$0.isGroup && !$0.isSpecial && !$0.isInfoNode && !$0.isFromExternalSubscription }
+            .filter { !$0.isGroup && !$0.isSpecial && !$0.isInfoNode }
             .map(\.name)
 
         await withTaskGroup(of: (String, Int?).self) { group in
@@ -708,7 +689,6 @@ public final class RouterController: ObservableObject {
             availableProxies: available,
             selectableCandidates: selectableCandidateNames,
             bypassLocalAndLAN: settings.bypassLocalAndLAN,
-            externalProxyBlocks: externalProxyBlocksByName,
             supportsProcessPathRegex: isMetaKernel
         )
         try patchedYAML.write(to: activeYAMLURL, atomically: true, encoding: .utf8)

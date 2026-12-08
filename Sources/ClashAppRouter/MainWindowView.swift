@@ -377,7 +377,7 @@ struct MainWindowView: View {
                     BrandLogoBadge(size: 54)
                     Text("还没有托管任何 AI 应用")
                         .font(.title3.weight(.semibold))
-                    Text("点击右上角「添加应用」，为 Claude、Cursor、Antigravity 或命令行工具单独指定国家/地区节点，支持从 Clash 中任意订阅跨订阅选节点。")
+                    Text("点击右上角「添加应用」，为 Claude、Cursor、Antigravity 或命令行工具单独绑定当前 Clash 订阅中的指定国家/地区节点。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -541,10 +541,10 @@ struct MainWindowView: View {
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
                                 .background(
-                                    (boundNode?.isFromExternalSubscription == true ? Color.purple : Color.accentColor).opacity(0.11),
+                                    Color.accentColor.opacity(0.11),
                                     in: Capsule()
                                 )
-                                .foregroundStyle(boundNode?.isFromExternalSubscription == true ? .purple : Color.accentColor)
+                                .foregroundStyle(Color.accentColor)
                                 .fixedSize(horizontal: true, vertical: false)
                         }
 
@@ -575,7 +575,7 @@ struct MainWindowView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .instantTooltip("点击切换代理节点（支持查看和跨订阅选择所有节点）", edge: .bottom)
+                .instantTooltip("点击从当前激活订阅中切换代理节点", edge: .bottom)
 
                 if let ms = boundNode?.delayMs {
                     Button {
@@ -644,7 +644,7 @@ struct MainWindowView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Clash 订阅与节点库")
                         .font(.system(size: 18, weight: .bold))
-                    Text("已自动读取 \(controller.activeClient.displayName) 中的全部 \(controller.subscriptions.count) 个订阅，可在任意应用规则中跨订阅选用节点")
+                    Text("已自动读取 \(controller.activeClient.displayName) 中的全部 \(controller.subscriptions.count) 个订阅，应用分流跟随当前激活的订阅节点")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -701,13 +701,13 @@ struct MainWindowView: View {
                                 Text("\(sub.name) 的节点 (\(filtered.count))")
                                     .font(.headline)
                                 if !sub.isActiveInClash {
-                                    Text("跨订阅可用 · 绑定到应用时将自动注入")
+                                    Text("未激活 · 需先在 \(controller.activeClient.displayName) 中切换启用")
                                         .font(.caption)
                                         .lineLimit(1)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 3)
-                                        .background(Color.purple.opacity(0.12), in: Capsule())
-                                        .foregroundStyle(.purple)
+                                        .background(Color.orange.opacity(0.12), in: Capsule())
+                                        .foregroundStyle(.orange)
                                         .fixedSize(horizontal: true, vertical: false)
                                 }
                                 Spacer()
