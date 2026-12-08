@@ -1,0 +1,427 @@
+import Foundation
+import Testing
+@testable import ClashAppRouterCore
+
+@Suite("ClashAppRouterCore Tests")
+struct ClashAppRouterCoreTests {
+    @Test("URL path segment encoding produces pure ASCII and round-trips Chinese/emoji/symbols")
+    func encodePathSegmentPureASCII() {
+        let raw = "🇯🇵AWS日本01 | 电信/移动"
+        let encoded = UnixSocketHTTPClient.encodePathSegment(raw)
+        #expect(encoded.allSatisfy { $0.isASCII })
+        #expect(!encoded.contains(" "))
+        #expect(!encoded.contains("|"))
+        #expect(!encoded.contains("/"))
+        #expect(encoded.removingPercentEncoding == raw)
+    }
+
+    @Test("HTTP response parsing with Content-Length, truncation rejection, and 204 no-body")
+    func parseHTTPResponseContentLengthAndNoBody() throws {
+        let raw = Data("HTTP/1.1 200 OK\r\nContent-Length: 15\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}extra".utf8)
+        let parsed = try UnixSocketHTTPClient.parseHTTPResponse(raw)
+        #expect(parsed.statusCode == 200)
+        #expect(String(data: parsed.body, encoding: .utf8) == "{\"ok\":true}extr")
+
+        let truncated = Data("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort".utf8)
+        #expect(throws: UnixSocketError.self) {
+            _ = try UnixSocketHTTPClient.parseHTTPResponse(truncated)
+        }
+
+        let noContent = Data("HTTP/1.1 204 No Content\r\n\r\nignored".utf8)
+        let parsed204 = try UnixSocketHTTPClient.parseHTTPResponse(noContent)
+        #expect(parsed204.statusCode == 204)
+        #expect(parsed204.body.isEmpty)
+    }
+
+    @Test("HTTP chunked decoding succeeds on valid stream and rejects incomplete stream")
+    func parseHTTPResponseChunked() throws {
+        let rawStr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n7;ext=1\r\n world!\r\n0\r\n\r\n"
+        let parsed = try UnixSocketHTTPClient.parseHTTPResponse(Data(rawStr.utf8))
+        #expect(parsed.statusCode == 200)
+        #expect(String(data: parsed.body, encoding: .utf8) == "hello world!")
+
+        let missingTerminator = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n".utf8)
+        #expect(throws: UnixSocketError.self) {
+            _ = try UnixSocketHTTPClient.parseHTTPResponse(missingTerminator)
+        }
+    }
+
+    @Test("Rule expression generation and comma rejection")
+    func ruleExpressionGenerationAndValidation() throws {
+        let appRule = AppRouteRule(
+            id: "claude-1",
+            displayName: "Claude",
+            matchMode: .appBundle,
+            matchValue: "/Applications/Claude.app",
+            targetProxy: "🇺🇸 美国节点"
+        )
+        #expect(
+            try ClashConfigPatcher.buildRuleExpression(for: appRule) ==
+            #"PROCESS-PATH-REGEX,^/Applications/Claude\.app/.*,AppRouter::claude-1"#
+        )
+
+        let cliRule = AppRouteRule(
+            id: "codex-1",
+            displayName: "Codex",
+            matchMode: .processName,
+            matchValue: "codex",
+            targetProxy: "🇯🇵 日本节点"
+        )
+        #expect(
+            try ClashConfigPatcher.buildRuleExpression(for: cliRule) ==
+            "PROCESS-NAME,codex,AppRouter::codex-1"
+        )
+
+        let commaRule = AppRouteRule(
+            id: "bad-1",
+            displayName: "Bad",
+            matchMode: .appBundle,
+            matchValue: "/Applications/Foo,Bar.app",
+            targetProxy: "DIRECT"
+        )
+        #expect(throws: ConfigPatcherError.self) {
+            _ = try ClashConfigPatcher.buildRuleExpression(for: commaRule)
+        }
+    }
+
+    @Test("YAML escaping control chars, top-level key spacing, Kill Switch, and lossless restore")
+    func yamlPatchIdempotencyKillSwitchAndRestore() throws {
+        #expect(ClashConfigPatcher.yamlQuote("A\tB\"C\\D") == #"\"A\tB\"C\\D\""#.replacingOccurrences(of: #"\"A"#, with: "\"A").replacingOccurrences(of: #"D\""#, with: "D\""))
+        #expect(ClashConfigPatcher.yamlQuote("node\t01") == "\"node\\t01\"")
+
+        let sampleYAML = """
+        mode: rule
+        proxies:
+        - name: 🇺🇸US-01
+          type: vless
+        proxy-groups :
+        - name: 🚀节点选择
+          type: select
+          proxies:
+          - 🇺🇸US-01
+        rules:
+        - DOMAIN-SUFFIX,local,DIRECT
+        - MATCH,🚀节点选择
+        """
+
+        let rules = [
+            AppRouteRule(
+                id: "claude-a1",
+                displayName: "Claude",
+                matchMode: .appBundle,
+                matchValue: "/Applications/Claude.app",
+                targetProxy: "🇺🇸US-01",
+                isEnabled: true,
+                killSwitchOnMissing: true
+            ),
+            AppRouteRule(
+                id: "cursor-b2",
+                displayName: "Cursor",
+                matchMode: .appBundle,
+                matchValue: "/Applications/Cursor.app",
+                targetProxy: "🇯🇵MissingNode",
+                isEnabled: true,
+                killSwitchOnMissing: true
+            )
+        ]
+
+        let patched1 = try ClashConfigPatcher.patchClashVergeYAML(
+            original: sampleYAML,
+            rules: rules,
+            availableProxies: ["🇺🇸US-01", "🚀节点选择"],
+            selectableCandidates: ["🚀节点选择", "🇺🇸US-01"],
+            bypassLocalAndLAN: true
+        )
+
+        #expect(patched1.contains(ClashConfigPatcher.groupsBeginMarker))
+        #expect(patched1.contains(ClashConfigPatcher.rulesBeginMarker))
+        #expect(patched1.contains(#"- name: "AppRouter::claude-a1""#))
+        #expect(patched1.contains(#"- "PROCESS-PATH-REGEX,^/Applications/Claude\\.app/.*,AppRouter::claude-a1""#))
+        #expect(patched1.contains(#"- "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve""#))
+
+        let cursorResolved = ClashConfigPatcher.buildGroupProxies(
+            for: rules[1],
+            availableProxies: ["🇺🇸US-01", "🚀节点选择"],
+            selectableCandidates: ["🚀节点选择", "🇺🇸US-01"]
+        )
+        #expect(cursorResolved.isKillSwitched)
+        #expect(cursorResolved.selected == "REJECT")
+        #expect(cursorResolved.orderedList.first == "REJECT")
+
+        let patched2 = try ClashConfigPatcher.patchClashVergeYAML(
+            original: patched1,
+            rules: rules,
+            availableProxies: ["🇺🇸US-01", "🚀节点选择"],
+            selectableCandidates: ["🚀节点选择", "🇺🇸US-01"],
+            bypassLocalAndLAN: true
+        )
+        #expect(patched1 == patched2)
+
+        let restored = ClashConfigPatcher.stripClashVergeYAML(patched2)
+        #expect(restored == sampleYAML)
+    }
+
+    @Test("Script.js patch, ES module rejection, lossless restore, and Node.js VM execution")
+    func scriptJSPatchAndLosslessRestoreAndNodeExecution() throws {
+        let esmScript = "export default function main(config) { return config; }\n"
+        #expect(throws: ConfigPatcherError.self) {
+            _ = try ClashConfigPatcher.patchScriptJS(
+                original: esmScript,
+                rules: [
+                    AppRouteRule(id: "a1", displayName: "A", matchMode: .processName, matchValue: "a", targetProxy: "DIRECT")
+                ],
+                bypassLocalAndLAN: true
+            )
+        }
+
+        let originalScript = """
+        // User custom comment
+        function main(config, profileName) {
+          config.__userTouched = profileName;
+          return config;
+        }
+        """
+
+        let rules = [
+            AppRouteRule(
+                id: "claude-1",
+                displayName: "Claude",
+                matchMode: .appBundle,
+                matchValue: "/Applications/Claude.app",
+                targetProxy: "🇺🇸US-01",
+                isEnabled: true,
+                killSwitchOnMissing: true
+            ),
+            AppRouteRule(
+                id: "dead-2",
+                displayName: "DeadApp",
+                matchMode: .processName,
+                matchValue: "deadcli",
+                targetProxy: "🇯🇵GoneNode",
+                isEnabled: true,
+                killSwitchOnMissing: true
+            )
+        ]
+
+        let patched = try ClashConfigPatcher.patchScriptJS(
+            original: originalScript,
+            rules: rules,
+            bypassLocalAndLAN: true
+        )
+
+        let restored = ClashConfigPatcher.stripScriptJS(patched)
+        #expect(restored == originalScript)
+
+        let repatched = try ClashConfigPatcher.patchScriptJS(
+            original: patched,
+            rules: rules,
+            bypassLocalAndLAN: true
+        )
+        #expect(patched == repatched)
+
+        let nodePath = "/Users/zmei/.local/bin/node"
+        if FileManager.default.isExecutableFile(atPath: nodePath) {
+            let tempJS = FileManager.default.temporaryDirectory.appendingPathComponent("test-clash-script-\(UUID().uuidString).js")
+            defer { try? FileManager.default.removeItem(at: tempJS) }
+            try patched.write(to: tempJS, atomically: true, encoding: .utf8)
+
+            let runner = """
+            const fs = require('fs');
+            const vm = require('vm');
+            const code = fs.readFileSync(\(ClashConfigPatcher.yamlQuote(tempJS.path)), 'utf8');
+            const ctx = {};
+            vm.createContext(ctx);
+            vm.runInContext(code, ctx);
+            const out = ctx.main({
+              proxies: [{ name: '🇺🇸US-01' }],
+              'proxy-groups': [{ name: '🚀Select', type: 'select', proxies: ['🇺🇸US-01'] }],
+              rules: ['MATCH,🚀Select']
+            }, 'TestProfile');
+            console.log(JSON.stringify(out));
+            """
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: nodePath)
+            proc.arguments = ["-e", runner]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            try proc.run()
+            proc.waitUntilExit()
+
+            let outData = pipe.fileHandleForReading.readDataToEndOfFile()
+            #expect(proc.terminationStatus == 0)
+
+            let obj = try #require(JSONSerialization.jsonObject(with: outData) as? [String: Any])
+            #expect(obj["__userTouched"] as? String == "TestProfile")
+            let groups = try #require(obj["proxy-groups"] as? [[String: Any]])
+            let claudeGroup = try #require(groups.first { ($0["name"] as? String) == "AppRouter::claude-1" })
+            #expect((claudeGroup["proxies"] as? [String])?.first == "🇺🇸US-01")
+
+            let deadGroup = try #require(groups.first { ($0["name"] as? String) == "AppRouter::dead-2" })
+            #expect((deadGroup["proxies"] as? [String])?.first == "REJECT")
+
+            let outRules = try #require(obj["rules"] as? [String])
+            #expect(outRules.first == "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve")
+            #expect(outRules.contains(#"PROCESS-PATH-REGEX,^/Applications/Claude\.app/.*,AppRouter::claude-1"#))
+            #expect(outRules.contains("PROCESS-NAME,deadcli,AppRouter::dead-2"))
+            #expect(outRules.last == "MATCH,🚀Select")
+        }
+    }
+
+    @Test("Active profile name parser ignores nested keys and inline comments")
+    func activeProfileNameParser() {
+        let yaml = """
+        nested:
+          current: WRONG
+        current: RTvpD6dqxfoD # active
+        items:
+        - uid: REIkJ46TWLJL
+          name: AntLink
+        - uid: RTvpD6dqxfoD
+          name: "赔钱机场" # comment
+        """
+        #expect(ClashConfigPatcher.activeProfileName(fromProfilesYAML: yaml) == "赔钱机场")
+    }
+
+    @Test("ConfigStore backs up corrupt rules.json and scopes backups by directory")
+    func configStoreCorruptRecoveryAndScopedBackups() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("clash-store-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = ConfigStore(baseDirectory: tmpDir)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        try "{corrupt json".write(to: store.storeFileURL, atomically: true, encoding: .utf8)
+
+        let loaded = store.load()
+        #expect(loaded.rules.isEmpty)
+        #expect(store.lastLoadError != nil)
+        let backupFiles = try FileManager.default.contentsOfDirectory(atPath: store.backupsDirectory.path)
+        #expect(backupFiles.contains { $0.hasPrefix("rules.json.corrupt-") })
+
+        // Scoped backups across two different Clash Verge data dirs
+        let dirA = tmpDir.appendingPathComponent("vergeA", isDirectory: true)
+        let dirB = tmpDir.appendingPathComponent("vergeB", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        let fileA = dirA.appendingPathComponent("Script.js")
+        let fileB = dirB.appendingPathComponent("Script.js")
+        try "A".write(to: fileA, atomically: true, encoding: .utf8)
+        try "B".write(to: fileB, atomically: true, encoding: .utf8)
+
+        try store.ensureInitialBackup(sourceURL: fileA, backupName: "Script.js.orig")
+        try store.ensureInitialBackup(sourceURL: fileB, backupName: "Script.js.orig")
+        let subDirs = try FileManager.default.contentsOfDirectory(atPath: store.backupsDirectory.path)
+            .filter { !$0.hasPrefix("rules.json.corrupt-") }
+        #expect(subDirs.count == 2)
+    }
+
+    @Test("Region detection covers CA, FR, AU and standard regions")
+    func regionDetection() {
+        #expect(ProxyRegion.detect(name: "🇨🇦 多伦多 01", isGroup: false, isSpecial: false) == .ca)
+        #expect(ProxyRegion.detect(name: "France Paris 02", isGroup: false, isSpecial: false) == .fr)
+        #expect(ProxyRegion.detect(name: "🇦🇺 Sydney 01", isGroup: false, isSpecial: false) == .au)
+        #expect(ProxyRegion.detect(name: "🇯🇵AWS日本01", isGroup: false, isSpecial: false) == .jp)
+    }
+
+    @Test("Multi-subscription loader parses all subscriptions and supports cross-subscription proxy injection")
+    func multiSubscriptionLoaderAndCrossSubPatch() throws {
+        let realDir = AppSettings.defaultClashVergeDataDir
+        let subs = SubscriptionLoader.loadAllSubscriptions(clashVergeDataDir: realDir)
+        if !subs.isEmpty {
+            #expect(subs.contains { $0.isActiveInClash })
+            let totalNodes = subs.reduce(0) { $0 + $1.nodes.count }
+            #expect(totalNodes > 10)
+        }
+
+        let sampleYAML = """
+        mode: rule
+        proxies:
+        - name: ActiveNode
+          type: vless
+        proxy-groups:
+        - name: Select
+          type: select
+          proxies:
+          - ActiveNode
+        rules:
+        - MATCH,Select
+        """
+
+        let extBlock = "- { name: 'ExtUS-01', type: ss, server: 1.2.3.4, port: 443, cipher: aes-256-gcm, password: secret }"
+        let patched = try ClashConfigPatcher.patchClashVergeYAML(
+            original: sampleYAML,
+            rules: [
+                AppRouteRule(
+                    id: "claude-ext",
+                    displayName: "Claude",
+                    matchMode: .appBundle,
+                    matchValue: "/Applications/Claude.app",
+                    targetProxy: "ExtUS-01"
+                )
+            ],
+            availableProxies: ["ActiveNode", "Select"],
+            selectableCandidates: ["Select", "ActiveNode"],
+            bypassLocalAndLAN: true,
+            externalProxyBlocks: ["ExtUS-01": extBlock]
+        )
+
+        #expect(patched.contains(ClashConfigPatcher.proxiesBeginMarker))
+        #expect(patched.contains("ExtUS-01"))
+        #expect(ClashConfigPatcher.stripClashVergeYAML(patched) == sampleYAML)
+    }
+
+    @Test("Live read-only Mihomo socket check and real clash-verge.yaml copy patch")
+    func liveReadOnlyMihomoSocketAndRealConfigPatchCopy() async throws {
+        let socketPath = "/tmp/verge/verge-mihomo.sock"
+        guard FileManager.default.fileExists(atPath: socketPath) else {
+            return
+        }
+
+        let client = MihomoClient(socketPath: socketPath)
+        let version = try await client.getVersion()
+        #expect(!version.isEmpty)
+
+        let cfg = try await client.getConfigs()
+        #expect(cfg.tunEnabled)
+
+        let proxies = try await client.getProxies()
+        #expect(proxies.count > 10)
+
+        _ = try await client.getConnections()
+
+        let realYAMLPath = AppSettings.defaultClashVergeDataDir + "/clash-verge.yaml"
+        if FileManager.default.fileExists(atPath: realYAMLPath) {
+            let originalYAML = try String(contentsOfFile: realYAMLPath, encoding: .utf8)
+            let available = Set(proxies.keys.filter { !$0.hasPrefix("AppRouter::") })
+            let sampleNode = proxies.values.first { !$0.isGroup && !$0.isSpecial && !$0.isInfoNode }?.name ?? "DIRECT"
+            let patched = try ClashConfigPatcher.patchClashVergeYAML(
+                original: originalYAML,
+                rules: [
+                    AppRouteRule(
+                        id: "test-claude",
+                        displayName: "Claude",
+                        matchMode: .appBundle,
+                        matchValue: "/Applications/Claude.app",
+                        targetProxy: sampleNode
+                    )
+                ],
+                availableProxies: available,
+                selectableCandidates: [sampleNode],
+                bypassLocalAndLAN: true
+            )
+            #expect(ClashConfigPatcher.stripClashVergeYAML(patched) == ClashConfigPatcher.stripClashVergeYAML(originalYAML))
+
+            let tempYAML = FileManager.default.temporaryDirectory.appendingPathComponent("real-patch-test-\(UUID().uuidString).yaml")
+            defer { try? FileManager.default.removeItem(at: tempYAML) }
+            try patched.write(to: tempYAML, atomically: true, encoding: .utf8)
+
+            let py = Process()
+            py.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            py.arguments = ["python3", "-c", "import importlib.util, sys; spec=importlib.util.find_spec('yaml'); sys.exit(0) if not spec else __import__('yaml').safe_load(open(sys.argv[1]))", tempYAML.path]
+            try py.run()
+            py.waitUntilExit()
+            #expect(py.terminationStatus == 0)
+        }
+    }
+}
