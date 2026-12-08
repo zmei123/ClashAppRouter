@@ -4,8 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-export DEVELOPER_DIR="/Library/Developer/CommandLineTools"
-export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]]; then
+  export DEVELOPER_DIR="/Library/Developer/CommandLineTools"
+  export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+fi
 
 echo "Generating macOS AppIcon.icns..."
 ICON_PNG="$ROOT_DIR/assets/AppIcon-1024.png"
