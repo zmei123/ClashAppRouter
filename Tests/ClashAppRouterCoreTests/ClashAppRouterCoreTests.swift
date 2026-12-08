@@ -493,6 +493,65 @@ struct ClashAppRouterCoreTests {
         #expect(ClashConfigPatcher.stripClashVergeYAML(patched) == sampleYAML)
     }
 
+    @Test("Patcher strips unmarked AppRouter groups and rules serialized by Clash Verge Script.js without duplicates")
+    func stripsUnmarkedReserializedAppRouterEntries() throws {
+        // Simulates clash-verge.yaml after Clash Verge Rev executed Script.js and stripped all YAML comments
+        let reserializedYAML = """
+        mode: rule
+        proxies:
+        - name: 🇯🇵JP-01
+          type: vless
+        - name: 🇸🇬SG-01
+          type: vless
+        proxy-groups:
+        - name: AppRouter::antigravity-4f8126
+          type: select
+          proxies:
+          - 🇯🇵JP-01
+          - DIRECT
+          - REJECT
+        - name: 🚀节点选择
+          type: select
+          proxies:
+          - 🇯🇵JP-01
+          - 🇸🇬SG-01
+        rules:
+        - PROCESS-PATH-REGEX,^/Applications/Antigravity\\.app/.*,AppRouter::antigravity-4f8126
+        - DOMAIN-SUFFIX,local,DIRECT
+        - MATCH,🚀节点选择
+        """
+
+        let patched = try ClashConfigPatcher.patchClashVergeYAML(
+            original: reserializedYAML,
+            rules: [
+                AppRouteRule(
+                    id: "antigravity-4f8126",
+                    displayName: "Antigravity",
+                    matchMode: .appBundle,
+                    matchValue: "/Applications/Antigravity.app",
+                    targetProxy: "🇯🇵JP-01"
+                ),
+                AppRouteRule(
+                    id: "chatgpt-9a1b2c",
+                    displayName: "ChatGPT",
+                    matchMode: .appBundle,
+                    matchValue: "/Applications/ChatGPT.app",
+                    targetProxy: "🇸🇬SG-01"
+                )
+            ],
+            availableProxies: ["🇯🇵JP-01", "🇸🇬SG-01", "🚀节点选择"],
+            selectableCandidates: ["🚀节点选择", "🇯🇵JP-01", "🇸🇬SG-01"],
+            bypassLocalAndLAN: true
+        )
+
+        // Must have exactly ONE AppRouter::antigravity-4f8126 group and ONE rule (no duplicate!)
+        let groupOccurrences = patched.components(separatedBy: "AppRouter::antigravity-4f8126").count - 1
+        #expect(groupOccurrences == 2) // 1 in proxy-groups + 1 in rules
+        #expect(patched.contains("AppRouter::chatgpt-9a1b2c"))
+        #expect(patched.contains("- name: 🚀节点选择"))
+        #expect(!patched.contains("- name: AppRouter::antigravity-4f8126\n  type: select\n  proxies:\n  - 🇯🇵JP-01\n  - DIRECT\n  - REJECT\n- name: 🚀节点选择"))
+    }
+
     @Test("Live read-only Mihomo socket check and real clash-verge.yaml copy patch")
     func liveReadOnlyMihomoSocketAndRealConfigPatchCopy() async throws {
         let socketPath = "/tmp/verge/verge-mihomo.sock"
