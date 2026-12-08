@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 ARCH="$(uname -m)"
 APP_PATH="$ROOT_DIR/build/ClashAppRouter.app"
 DIST_DIR="$ROOT_DIR/dist"
@@ -18,7 +18,7 @@ if [[ ! -d "$APP_PATH" ]]; then
   "$ROOT_DIR/scripts/build_app.sh"
 fi
 
-rm -rf "$DIST_DIR" "$DMG_STAGING" "$DMG_RW" "$PKG_COMPONENT"
+rm -rf "$DMG_STAGING" "$DMG_RW" "$PKG_COMPONENT" "$DMG_OUT" "$PKG_OUT"
 mkdir -p "$DIST_DIR" "$DMG_STAGING"
 
 # 1. Build DMG (drag-to-Applications installer)

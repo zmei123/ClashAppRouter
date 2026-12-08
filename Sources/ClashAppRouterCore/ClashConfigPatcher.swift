@@ -170,7 +170,65 @@ public enum ClashConfigPatcher {
         lines = removeBlock(lines: lines, begin: proxiesBeginMarker, end: proxiesEndMarker)
         lines = removeBlock(lines: lines, begin: groupsBeginMarker, end: groupsEndMarker)
         lines = removeBlock(lines: lines, begin: rulesBeginMarker, end: rulesEndMarker)
+        lines = stripUnmarkedAppRouterEntries(lines: lines)
         return lines.joined(separator: "\n")
+    }
+
+    /// Removes any unmarked `AppRouter::` proxy-groups and rules that Clash Verge Rev
+    /// may have serialized from `Script.js` (YAML serialization strips comment markers).
+    private static func stripUnmarkedAppRouterEntries(lines: [String]) -> [String] {
+        var result: [String] = []
+        var section: String? = nil
+        var skippingGroupIndent: Int? = nil
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let isTopLevel = !line.hasPrefix(" ") && !line.hasPrefix("\t") && !trimmed.isEmpty && !trimmed.hasPrefix("#") && !trimmed.hasPrefix("-")
+
+            if isTopLevel {
+                skippingGroupIndent = nil
+                if trimmed.hasPrefix("proxy-groups") && trimmed.contains(":") {
+                    section = "proxy-groups"
+                } else if trimmed.hasPrefix("rules") && trimmed.contains(":") {
+                    section = "rules"
+                } else {
+                    section = nil
+                }
+                result.append(line)
+                continue
+            }
+
+            if let skipIndent = skippingGroupIndent {
+                if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                    continue
+                }
+                let indent = line.prefix(while: { $0 == " " }).count
+                if indent > skipIndent || (indent == skipIndent && !trimmed.hasPrefix("- ")) {
+                    continue
+                }
+                skippingGroupIndent = nil
+            }
+
+            if section == "proxy-groups" && trimmed.hasPrefix("- name:") {
+                let rawName = String(trimmed.dropFirst("- name:".count))
+                let parsedName = parseYAMLScalar(rawName)
+                if parsedName.hasPrefix("AppRouter::") {
+                    skippingGroupIndent = line.prefix(while: { $0 == " " }).count
+                    continue
+                }
+            }
+
+            if section == "rules" && trimmed.hasPrefix("- ") {
+                let rawRule = String(trimmed.dropFirst(2))
+                let parsedRule = parseYAMLScalar(rawRule)
+                if parsedRule.contains(",AppRouter::") {
+                    continue
+                }
+            }
+
+            result.append(line)
+        }
+        return result
     }
 
     public static func patchClashVergeYAML(
@@ -195,11 +253,17 @@ public enum ClashConfigPatcher {
         var lines = stripped.components(separatedBy: "\n")
 
         // Collect any cross-subscription proxies required by enabled rules that aren't already in active YAML
+        let existingYAMLProxyNames = Set(
+            SubscriptionLoader.parseProxiesFromYAML(stripped, subscriptionUID: "_active", subscriptionName: "_active").map(\.name)
+        )
         var injectedProxyNames: Set<String> = []
         var proxyLines: [String] = []
         for rule in enabledRules {
             let target = rule.targetProxy
-            if target != "DIRECT" && target != "REJECT" && !availableProxies.contains(target) && !injectedProxyNames.contains(target) {
+            if target != "DIRECT" && target != "REJECT"
+                && !availableProxies.contains(target)
+                && !existingYAMLProxyNames.contains(target)
+                && !injectedProxyNames.contains(target) {
                 if let rawBlock = externalProxyBlocks[target] {
                     injectedProxyNames.insert(target)
                     proxyLines.append(contentsOf: rawBlock.components(separatedBy: "\n"))
@@ -356,8 +420,11 @@ public enum ClashConfigPatcher {
 
           config["proxy-groups"] = [...generatedGroups, ...cleanedGroups];
 
-          const existingRules = Array.isArray(config.rules) ? config.rules : [];
-          const injectedRules = [...bypassRules, ...appRules.map(r => r.ruleExpr)];
+          const existingRules = (Array.isArray(config.rules) ? config.rules : [])
+            .filter(r => !(typeof r === "string" && r.includes(",AppRouter::")));
+          const existingRuleSet = new Set(existingRules.slice(0, 30));
+          const dedupedBypass = bypassRules.filter(b => !existingRuleSet.has(b));
+          const injectedRules = [...dedupedBypass, ...appRules.map(r => r.ruleExpr)];
           config.rules = [...injectedRules, ...existingRules];
           return config;
         }
