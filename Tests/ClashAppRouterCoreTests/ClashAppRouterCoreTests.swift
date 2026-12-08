@@ -219,8 +219,16 @@ struct ClashAppRouterCoreTests {
         )
         #expect(patched == repatched)
 
-        let nodePath = "/Users/zmei/.local/bin/node"
-        if FileManager.default.isExecutableFile(atPath: nodePath) {
+        let envNode = Process()
+        envNode.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        envNode.arguments = ["which", "node"]
+        let whichPipe = Pipe()
+        envNode.standardOutput = whichPipe
+        try? envNode.run()
+        envNode.waitUntilExit()
+        let nodePath = String(data: whichPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !nodePath.isEmpty && FileManager.default.isExecutableFile(atPath: nodePath) {
             let tempJS = FileManager.default.temporaryDirectory.appendingPathComponent("test-clash-script-\(UUID().uuidString).js")
             defer { try? FileManager.default.removeItem(at: tempJS) }
             try patched.write(to: tempJS, atomically: true, encoding: .utf8)
@@ -274,14 +282,14 @@ struct ClashAppRouterCoreTests {
         let yaml = """
         nested:
           current: WRONG
-        current: RTvpD6dqxfoD # active
+        current: profileB # active
         items:
-        - uid: REIkJ46TWLJL
-          name: AntLink
-        - uid: RTvpD6dqxfoD
-          name: "赔钱机场" # comment
+        - uid: profileA
+          name: AirportA
+        - uid: profileB
+          name: "AirportB" # comment
         """
-        #expect(ClashConfigPatcher.activeProfileName(fromProfilesYAML: yaml) == "赔钱机场")
+        #expect(ClashConfigPatcher.activeProfileName(fromProfilesYAML: yaml) == "AirportB")
     }
 
     @Test("ConfigStore backs up corrupt rules.json and scopes backups by directory")
@@ -322,6 +330,120 @@ struct ClashAppRouterCoreTests {
         #expect(ProxyRegion.detect(name: "France Paris 02", isGroup: false, isSpecial: false) == .fr)
         #expect(ProxyRegion.detect(name: "🇦🇺 Sydney 01", isGroup: false, isSpecial: false) == .au)
         #expect(ProxyRegion.detect(name: "🇯🇵AWS日本01", isGroup: false, isSpecial: false) == .jp)
+    }
+
+    @Test("External controller & secret YAML parsing across all Clash address formats")
+    func externalControllerParsing() {
+        let yaml1 = """
+        external-controller: :9090 # default
+        secret: "my-secret-123"
+        """
+        let c1 = ClashClientDetector.parseExternalController(fromYAML: yaml1)
+        #expect(c1.baseURL == "http://127.0.0.1:9090")
+        #expect(c1.secret == "my-secret-123")
+
+        let yaml2 = """
+        external-controller: '0.0.0.0:9097'
+        secret: ''
+        """
+        let c2 = ClashClientDetector.parseExternalController(fromYAML: yaml2)
+        #expect(c2.baseURL == "http://127.0.0.1:9097")
+        #expect(c2.secret == nil)
+
+        #expect(ClashClientDetector.normalizeControllerAddress("[::]:9091") == "http://127.0.0.1:9091")
+        #expect(ClashClientDetector.normalizeControllerAddress("http://127.0.0.1:9090/") == "http://127.0.0.1:9090")
+    }
+
+    @Test("Multi-client detection and subscription loading for Mihomo Party, ClashX Meta, and FlClash")
+    func multiClientMockDetectionAndSubscriptions() throws {
+        let tmpHome = FileManager.default.temporaryDirectory.appendingPathComponent("mock-home-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpHome) }
+        let fm = FileManager.default
+
+        // 1. Mock Mihomo Party
+        let partyDir = tmpHome.appendingPathComponent("Library/Application Support/mihomo-party", isDirectory: true)
+        try fm.createDirectory(at: partyDir.appendingPathComponent("work"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: partyDir.appendingPathComponent("profiles"), withIntermediateDirectories: true)
+        try "external-controller: 127.0.0.1:9091\nsecret: party-sec\nproxies:\n- { name: '🇺🇸PartyUS', type: ss }\nproxy-groups:\n- name: Proxy\n  type: select\n  proxies:\n  - 🇺🇸PartyUS\nrules:\n- MATCH,Proxy\n"
+            .write(to: partyDir.appendingPathComponent("work/config.yaml"), atomically: true, encoding: .utf8)
+        try "current: sub1\nitems:\n  - id: sub1\n    name: PartyAirport\n    type: remote\n    extra:\n      upload: 100\n      download: 200\n      total: 1000\n    file: sub1.yaml\n    url: https://example.com/sub\n"
+            .write(to: partyDir.appendingPathComponent("profile.yaml"), atomically: true, encoding: .utf8)
+        try "proxies:\n  - { name: '🇺🇸PartyUS', type: ss, server: 1.1.1.1, port: 443 }\n"
+            .write(to: partyDir.appendingPathComponent("profiles/sub1.yaml"), atomically: true, encoding: .utf8)
+
+        // 2. Mock ClashX Meta
+        let metaSupport = tmpHome.appendingPathComponent("Library/Application Support/com.metacubex.ClashX.meta", isDirectory: true)
+        let dotClash = tmpHome.appendingPathComponent(".config/clash", isDirectory: true)
+        try fm.createDirectory(at: metaSupport, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dotClash, withIntermediateDirectories: true)
+        try "external-controller: 127.0.0.1:9092\nproxies:\n- { name: '🇯🇵MetaJP', type: vless, server: 2.2.2.2, port: 443 }\n"
+            .write(to: dotClash.appendingPathComponent("airport_a.yaml"), atomically: true, encoding: .utf8)
+        try "proxies:\n- { name: '🇸🇬MetaSG', type: vless, server: 3.3.3.3, port: 443 }\n"
+            .write(to: dotClash.appendingPathComponent("airport_b.yaml"), atomically: true, encoding: .utf8)
+
+        // 3. Mock FlClash
+        let flDir = tmpHome.appendingPathComponent("Library/Application Support/com.follow.clash", isDirectory: true)
+        try fm.createDirectory(at: flDir.appendingPathComponent("profiles"), withIntermediateDirectories: true)
+        try "external-controller: 127.0.0.1:9093\nproxies:\n- { name: '🇬🇧FlUK', type: trojan, server: 4.4.4.4, port: 443 }\n"
+            .write(to: flDir.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
+
+        let detected = ClashClientDetector.detectAll(
+            homeDirectory: tmpHome.path,
+            runningBundleIDs: ["com.mihomo-party.app"]
+        )
+
+        let party = try #require(detected.first { $0.kind == .mihomoParty })
+        #expect(party.isRunning)
+        #expect(party.endpoint == .http(baseURL: "http://127.0.0.1:9091", secret: "party-sec"))
+        let partySubs = SubscriptionLoader.loadAllSubscriptions(for: party)
+        #expect(partySubs.count == 1)
+        #expect(partySubs.first?.name == "PartyAirport")
+        #expect(partySubs.first?.nodes.first?.name == "🇺🇸PartyUS")
+
+        let meta = try #require(detected.first { $0.kind == .clashXMeta })
+        let metaSubs = SubscriptionLoader.loadAllSubscriptions(for: meta)
+        #expect(metaSubs.count == 2)
+
+        let fl = try #require(detected.first { $0.kind == .flClash })
+        #expect(fl.endpoint == .http(baseURL: "http://127.0.0.1:9093", secret: nil))
+        let flSubs = SubscriptionLoader.loadAllSubscriptions(for: fl)
+        #expect(flSubs.first?.nodes.first?.name == "🇬🇧FlUK")
+    }
+
+    @Test("Legacy non-Meta kernel falls back from PROCESS-PATH-REGEX to PROCESS-NAME")
+    func legacyKernelRuleFallback() throws {
+        let appRule = AppRouteRule(
+            id: "claude-leg",
+            displayName: "Claude",
+            matchMode: .appBundle,
+            matchValue: "/Applications/Claude.app",
+            targetProxy: "🇺🇸US-01"
+        )
+        let metaExpr = try ClashConfigPatcher.buildRuleExpression(for: appRule, supportsProcessPathRegex: true)
+        let legacyExpr = try ClashConfigPatcher.buildRuleExpression(for: appRule, supportsProcessPathRegex: false)
+        #expect(metaExpr.hasPrefix("PROCESS-PATH-REGEX,"))
+        #expect(legacyExpr == "PROCESS-NAME,Claude,AppRouter::claude-leg")
+    }
+
+    @Test("Backward-compatible decoding of v0.2.0 rules.json without new client settings fields")
+    func backwardCompatibleStoreDecoding() throws {
+        let oldJSON = """
+        {
+          "version": 1,
+          "settings": {
+            "clashVergeDataDir": "/tmp/verge",
+            "mihomoSocketPath": "/tmp/verge.sock",
+            "defaultKillSwitchOnMissing": true,
+            "closeOldConnectionsOnSwitch": true,
+            "bypassLocalAndLAN": true
+          },
+          "rules": []
+        }
+        """
+        let decoded = try JSONDecoder().decode(RouterStoreData.self, from: Data(oldJSON.utf8))
+        #expect(decoded.settings.clientKind == .auto)
+        #expect(decoded.settings.clashVergeDataDir == "/tmp/verge")
+        #expect(decoded.settings.customHTTPBaseURL == "http://127.0.0.1:9090")
     }
 
     @Test("Multi-subscription loader parses all subscriptions and supports cross-subscription proxy injection")

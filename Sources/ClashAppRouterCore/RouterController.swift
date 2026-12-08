@@ -6,6 +6,8 @@ import UserNotifications
 public final class RouterController: ObservableObject {
     @Published public var settings: AppSettings
     @Published public var rules: [AppRouteRule]
+    @Published public var detectedClients: [DetectedClashClient] = []
+    @Published public var activeClient: DetectedClashClient
     @Published public var proxies: [String: ProxyNode] = [:]
     @Published public var subscriptions: [ClashSubscription] = []
     @Published public var refreshingSubscriptionUIDs: Set<String> = []
@@ -13,6 +15,7 @@ public final class RouterController: ObservableObject {
     @Published public var statusByRuleId: [String: RuleRuntimeStatus] = [:]
 
     @Published public var mihomoVersion: String = "-"
+    @Published public var isMetaKernel: Bool = true
     @Published public var tunEnabled: Bool = false
     @Published public var findProcessMode: String = "-"
     @Published public var activeProfileName: String = "-"
@@ -35,7 +38,11 @@ public final class RouterController: ObservableObject {
         let loaded = store.load()
         self.settings = loaded.settings
         self.rules = loaded.rules
-        self.client = MihomoClient(socketPath: loaded.settings.mihomoSocketPath)
+        let scanned = ClashClientDetector.detectAll()
+        self.detectedClients = scanned
+        let resolved = ClashClientDetector.resolveActiveClient(settings: loaded.settings, detected: scanned)
+        self.activeClient = resolved
+        self.client = MihomoClient(endpoint: resolved.endpoint)
         if let loadErr = store.lastLoadError {
             self.lastError = loadErr
         }
@@ -81,6 +88,17 @@ public final class RouterController: ObservableObject {
         }
     }
 
+    public var selectableCandidateNames: [String] {
+        proxies.values
+            .filter { !$0.name.hasPrefix("AppRouter::") && !$0.isSpecial && $0.name != "GLOBAL" && $0.name != "COMPATIBLE" && $0.name != "PASS" }
+            .sorted { lhs, rhs in
+                if lhs.isGroup != rhs.isGroup { return lhs.isGroup }
+                if lhs.isInfoNode != rhs.isInfoNode { return !lhs.isInfoNode }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+            .map(\.name)
+    }
+
     public func subscriptionNameForProxy(_ proxyName: String) -> String? {
         for sub in subscriptions {
             if sub.nodes.contains(where: { $0.name == proxyName }) {
@@ -100,10 +118,48 @@ public final class RouterController: ObservableObject {
         return map
     }
 
+    public var killSwitchedRules: [AppRouteRule] {
+        rules.filter { statusByRuleId[$0.id]?.isKillSwitched == true }
+    }
+
+    public func existingRule(matchingMode mode: AppMatchMode, value: String) -> AppRouteRule? {
+        let normalized = AppRouteRule.normalizedMatchValue(value, mode: mode).lowercased()
+        return rules.first {
+            $0.matchMode == mode && AppRouteRule.normalizedMatchValue($0.matchValue, mode: $0.matchMode).lowercased() == normalized
+        }
+    }
+
+    public func rescanClients() async {
+        let scanned = ClashClientDetector.detectAll()
+        detectedClients = scanned
+        let resolved = ClashClientDetector.resolveActiveClient(settings: settings, detected: scanned)
+        activeClient = resolved
+        isMetaKernel = (resolved.kind != .clashXPro)
+        client = MihomoClient(endpoint: resolved.endpoint)
+        refreshSubscriptionsFromDisk()
+        await pollLiveState()
+    }
+
+    public func switchClientKind(_ kind: ClashClientKind) async {
+        var updated = settings
+        updated.clientKind = kind
+        await updateSettings(updated, triggerSync: false)
+        await rescanClients()
+        lastBannerMessage = "已切换适配目标：\(activeClient.displayName) (\(activeClient.endpoint.displayDescription))"
+    }
+
     public func refreshSubscriptionsFromDisk() {
-        subscriptions = SubscriptionLoader.loadAllSubscriptions(clashVergeDataDir: settings.clashVergeDataDir)
+        subscriptions = SubscriptionLoader.loadAllSubscriptions(for: activeClient)
         if let active = subscriptions.first(where: \.isActiveInClash) {
             activeProfileName = active.name
+        } else if let registryPath = activeClient.profilesRegistryPath,
+                  let text = try? String(contentsOfFile: registryPath, encoding: .utf8),
+                  let name = ClashConfigPatcher.activeProfileName(fromProfilesYAML: text) {
+            activeProfileName = name
+        } else {
+            activeProfileName = URL(fileURLWithPath: activeClient.activeConfigPath)
+                .deletingPathExtension()
+                .lastPathComponent
         }
     }
 
@@ -113,10 +169,7 @@ public final class RouterController: ObservableObject {
         defer { refreshingSubscriptionUIDs.remove(subscription.uid) }
 
         do {
-            let count = try await SubscriptionLoader.refreshRemoteSubscription(
-                subscription,
-                clashVergeDataDir: settings.clashVergeDataDir
-            )
+            let count = try await SubscriptionLoader.refreshRemoteSubscription(subscription)
             refreshSubscriptionsFromDisk()
             if !rules.filter(\.isEnabled).isEmpty {
                 await persistAndSyncAllRules()
@@ -136,28 +189,6 @@ public final class RouterController: ObservableObject {
         } else {
             await refreshAll()
             lastBannerMessage = "已重新读取本地 Clash 订阅与节点"
-        }
-    }
-
-    public var selectableCandidateNames: [String] {
-        proxies.values
-            .filter { !$0.name.hasPrefix("AppRouter::") && !$0.isSpecial && $0.name != "GLOBAL" && $0.name != "COMPATIBLE" && $0.name != "PASS" }
-            .sorted { lhs, rhs in
-                if lhs.isGroup != rhs.isGroup { return lhs.isGroup }
-                if lhs.isInfoNode != rhs.isInfoNode { return !lhs.isInfoNode }
-                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-            }
-            .map(\.name)
-    }
-
-    public var killSwitchedRules: [AppRouteRule] {
-        rules.filter { statusByRuleId[$0.id]?.isKillSwitched == true }
-    }
-
-    public func existingRule(matchingMode mode: AppMatchMode, value: String) -> AppRouteRule? {
-        let normalized = AppRouteRule.normalizedMatchValue(value, mode: mode).lowercased()
-        return rules.first {
-            $0.matchMode == mode && AppRouteRule.normalizedMatchValue($0.matchValue, mode: $0.matchMode).lowercased() == normalized
         }
     }
 
@@ -182,23 +213,21 @@ public final class RouterController: ObservableObject {
     }
 
     public func refreshAll() async {
-        client = MihomoClient(socketPath: settings.mihomoSocketPath)
-        refreshSubscriptionsFromDisk()
-        refreshProfileName()
-        await pollLiveState()
+        await rescanClients()
     }
 
     public func pollLiveState() async {
         guard !isApplying else { return }
         do {
-            async let ver = client.getVersion()
+            async let verInfo = client.getVersionInfo()
             async let cfg = client.getConfigs()
             async let prox = client.getProxies()
             async let conns = client.getConnections()
 
-            let (v, c, p, cx) = try await (ver, cfg, prox, conns)
+            let (v, c, p, cx) = try await (verInfo, cfg, prox, conns)
             guard !isApplying else { return }
-            mihomoVersion = v
+            mihomoVersion = v.version
+            isMetaKernel = v.isMeta
             tunEnabled = c.tunEnabled
             findProcessMode = c.findProcessMode
             proxies = p
@@ -283,8 +312,6 @@ public final class RouterController: ObservableObject {
             return
         }
 
-        // Fast path: if rule is enabled, group already exists in Mihomo, and newProxy is in its `all` list,
-        // switch immediately via API AND keep both Script.js and clash-verge.yaml consistent on disk (without reload).
         if !isApplying,
            rule.isEnabled,
            let group = proxies[rule.groupName],
@@ -293,8 +320,8 @@ public final class RouterController: ObservableObject {
             defer { isApplying = false }
             do {
                 try await client.selectProxy(group: rule.groupName, proxy: newProxy)
-                try patchScriptFileOnly()
-                try patchClashYAMLOnDiskOnly()
+                try patchScriptFileOnlyIfSupported()
+                try patchActiveYAMLOnDiskOnly()
                 if settings.closeOldConnectionsOnSwitch {
                     let closed = try await client.closeConnectionsMatching(rule: rule)
                     lastBannerMessage = "已将 \(rule.displayName) 切换至 \(newProxy)" + (closed > 0 ? "（已断开 \(closed) 个旧连接）" : "")
@@ -316,22 +343,37 @@ public final class RouterController: ObservableObject {
         await persistAndSyncAllRules()
     }
 
-    public func updateSettings(_ newSettings: AppSettings) async {
-        let needsSync = newSettings.bypassLocalAndLAN != settings.bypassLocalAndLAN
+    public func updateSettings(_ newSettings: AppSettings, triggerSync: Bool = true) async {
+        let clientChanged = newSettings.clientKind != settings.clientKind
+            || newSettings.customEndpointMode != settings.customEndpointMode
+            || newSettings.customHTTPBaseURL != settings.customHTTPBaseURL
+            || newSettings.customSecret != settings.customSecret
+            || newSettings.customActiveConfigPath != settings.customActiveConfigPath
+            || newSettings.customProfilesDir != settings.customProfilesDir
+            || newSettings.customScriptJSPath != settings.customScriptJSPath
             || newSettings.clashVergeDataDir != settings.clashVergeDataDir
             || newSettings.mihomoSocketPath != settings.mihomoSocketPath
+        let needsSync = newSettings.bypassLocalAndLAN != settings.bypassLocalAndLAN || clientChanged
+
         let previous = settings
         settings = newSettings
-        client = MihomoClient(socketPath: settings.mihomoSocketPath)
         do {
             try saveStoreOrThrow()
         } catch {
             settings = previous
-            client = MihomoClient(socketPath: previous.mihomoSocketPath)
             lastError = "保存设置失败: \(error.localizedDescription)"
             return
         }
-        if needsSync {
+
+        if clientChanged {
+            let resolved = ClashClientDetector.resolveActiveClient(settings: settings, detected: detectedClients)
+            activeClient = resolved
+            isMetaKernel = (resolved.kind != .clashXPro)
+            client = MihomoClient(endpoint: resolved.endpoint)
+            refreshSubscriptionsFromDisk()
+        }
+
+        if triggerSync && needsSync {
             await persistAndSyncAllRules()
         }
     }
@@ -360,28 +402,37 @@ public final class RouterController: ObservableObject {
             return
         }
 
-        let dataDir = URL(fileURLWithPath: settings.clashVergeDataDir, isDirectory: true)
-        let clashYAMLURL = dataDir.appendingPathComponent("clash-verge.yaml")
-        let scriptJSURL = dataDir.appendingPathComponent("profiles/Script.js")
+        let activeYAMLURL = URL(fileURLWithPath: activeClient.activeConfigPath)
+        let scriptJSURL = activeClient.scriptJSPath.map { URL(fileURLWithPath: $0) }
 
-        let hadScriptFile = FileManager.default.fileExists(atPath: scriptJSURL.path)
-        let originalScript = hadScriptFile ? (try? String(contentsOf: scriptJSURL, encoding: .utf8)) : nil
-        let originalYAML = try? String(contentsOf: clashYAMLURL, encoding: .utf8)
+        let hadScriptFile = scriptJSURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let originalScript = (hadScriptFile && scriptJSURL != nil) ? (try? String(contentsOf: scriptJSURL!, encoding: .utf8)) : nil
+        let originalYAML = try? String(contentsOf: activeYAMLURL, encoding: .utf8)
 
         do {
-            try store.ensureInitialBackup(sourceURL: clashYAMLURL, backupName: "clash-verge.yaml.orig")
-            try store.ensureInitialBackup(sourceURL: scriptJSURL, backupName: "Script.js.orig")
-
-            guard let originalYAML else {
-                throw NSError(domain: "ClashAppRouter", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法读取 \(clashYAMLURL.path)"])
+            if let liveVer = try? await client.getVersionInfo() {
+                mihomoVersion = liveVer.version
+                isMetaKernel = liveVer.isMeta
+            }
+            try store.ensureInitialBackup(sourceURL: activeYAMLURL, backupName: "\(activeYAMLURL.lastPathComponent).orig")
+            if let scriptJSURL {
+                try store.ensureInitialBackup(sourceURL: scriptJSURL, backupName: "Script.js.orig")
             }
 
-            let scriptBase = originalScript ?? "// Define main function (script entry)\n\nfunction main(config, profileName) {\n  return config;\n}\n"
-            let patchedJS = try ClashConfigPatcher.patchScriptJS(
-                original: scriptBase,
-                rules: rules,
-                bypassLocalAndLAN: settings.bypassLocalAndLAN
-            )
+            guard let originalYAML else {
+                throw NSError(domain: "ClashAppRouter", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法读取配置文件 \(activeYAMLURL.path)"])
+            }
+
+            var patchedJS: String?
+            if scriptJSURL != nil {
+                let scriptBase = originalScript ?? "// Define main function (script entry)\n\nfunction main(config, profileName) {\n  return config;\n}\n"
+                patchedJS = try ClashConfigPatcher.patchScriptJS(
+                    original: scriptBase,
+                    rules: rules,
+                    bypassLocalAndLAN: settings.bypassLocalAndLAN,
+                    supportsProcessPathRegex: isMetaKernel
+                )
+            }
 
             let available = Set(proxies.keys.filter { !$0.hasPrefix("AppRouter::") })
             let patchedYAML = try ClashConfigPatcher.patchClashVergeYAML(
@@ -390,29 +441,34 @@ public final class RouterController: ObservableObject {
                 availableProxies: available,
                 selectableCandidates: selectableCandidateNames,
                 bypassLocalAndLAN: settings.bypassLocalAndLAN,
-                externalProxyBlocks: externalProxyBlocksByName
+                externalProxyBlocks: externalProxyBlocksByName,
+                supportsProcessPathRegex: isMetaKernel
             )
 
-            try patchedJS.write(to: scriptJSURL, atomically: true, encoding: .utf8)
+            if let scriptJSURL, let patchedJS {
+                try patchedJS.write(to: scriptJSURL, atomically: true, encoding: .utf8)
+            }
+
             do {
-                try patchedYAML.write(to: clashYAMLURL, atomically: true, encoding: .utf8)
-                try await client.reloadConfig(path: clashYAMLURL.path)
+                try patchedYAML.write(to: activeYAMLURL, atomically: true, encoding: .utf8)
+                try await client.reloadConfig(path: activeYAMLURL.path)
             } catch {
-                // Transactionally roll back BOTH files
                 var rollbackErrors: [String] = []
                 do {
-                    try originalYAML.write(to: clashYAMLURL, atomically: true, encoding: .utf8)
+                    try originalYAML.write(to: activeYAMLURL, atomically: true, encoding: .utf8)
                 } catch let rbErr {
                     rollbackErrors.append("YAML 回滚失败: \(rbErr.localizedDescription)")
                 }
-                if let originalScript {
-                    do {
-                        try originalScript.write(to: scriptJSURL, atomically: true, encoding: .utf8)
-                    } catch let rbErr {
-                        rollbackErrors.append("Script.js 回滚失败: \(rbErr.localizedDescription)")
+                if let scriptJSURL {
+                    if let originalScript {
+                        do {
+                            try originalScript.write(to: scriptJSURL, atomically: true, encoding: .utf8)
+                        } catch let rbErr {
+                            rollbackErrors.append("Script.js 回滚失败: \(rbErr.localizedDescription)")
+                        }
+                    } else if !hadScriptFile {
+                        try? FileManager.default.removeItem(at: scriptJSURL)
                     }
-                } else if !hadScriptFile {
-                    try? FileManager.default.removeItem(at: scriptJSURL)
                 }
                 if rollbackErrors.isEmpty {
                     throw error
@@ -425,7 +481,6 @@ public final class RouterController: ObservableObject {
                 }
             }
 
-            // Re-fetch proxies and explicitly enforce selected proxy (or REJECT kill-switch) to override cache.db
             let freshProxies = try await client.getProxies()
             proxies = freshProxies
             let freshAvailable = Set(freshProxies.keys.filter { !$0.hasPrefix("AppRouter::") })
@@ -450,7 +505,7 @@ public final class RouterController: ObservableObject {
             isApplying = false
             await pollLiveState()
             if selectionErrors.isEmpty {
-                lastBannerMessage = "规则已同步到 Clash Verge Rev"
+                lastBannerMessage = "规则已同步到 \(activeClient.displayName)"
                 lastError = nil
             } else {
                 lastError = "规则已重载，但部分策略组切换失败: \(selectionErrors.joined(separator: "; "))"
@@ -465,22 +520,21 @@ public final class RouterController: ObservableObject {
         isApplying = true
         defer { isApplying = false }
 
-        let dataDir = URL(fileURLWithPath: settings.clashVergeDataDir, isDirectory: true)
-        let clashYAMLURL = dataDir.appendingPathComponent("clash-verge.yaml")
-        let scriptJSURL = dataDir.appendingPathComponent("profiles/Script.js")
+        let activeYAMLURL = URL(fileURLWithPath: activeClient.activeConfigPath)
+        let scriptJSURL = activeClient.scriptJSPath.map { URL(fileURLWithPath: $0) }
 
         do {
-            if FileManager.default.fileExists(atPath: scriptJSURL.path) {
+            if let scriptJSURL, FileManager.default.fileExists(atPath: scriptJSURL.path) {
                 let currentJS = try String(contentsOf: scriptJSURL, encoding: .utf8)
                 let cleanJS = ClashConfigPatcher.stripScriptJS(currentJS)
                 try cleanJS.write(to: scriptJSURL, atomically: true, encoding: .utf8)
             }
 
-            if FileManager.default.fileExists(atPath: clashYAMLURL.path) {
-                let currentYAML = try String(contentsOf: clashYAMLURL, encoding: .utf8)
+            if FileManager.default.fileExists(atPath: activeYAMLURL.path) {
+                let currentYAML = try String(contentsOf: activeYAMLURL, encoding: .utf8)
                 let cleanYAML = ClashConfigPatcher.stripClashVergeYAML(currentYAML)
-                try cleanYAML.write(to: clashYAMLURL, atomically: true, encoding: .utf8)
-                try await client.reloadConfig(path: clashYAMLURL.path)
+                try cleanYAML.write(to: activeYAMLURL, atomically: true, encoding: .utf8)
+                try await client.reloadConfig(path: activeYAMLURL.path)
             }
 
             for idx in rules.indices {
@@ -489,7 +543,7 @@ public final class RouterController: ObservableObject {
             try saveStoreOrThrow()
             isApplying = false
             await pollLiveState()
-            lastBannerMessage = "已还原 Clash Verge 原始配置（应用规则已暂停）"
+            lastBannerMessage = "已还原 \(activeClient.displayName) 原始配置（应用规则已暂停）"
             lastError = nil
         } catch {
             lastError = "还原配置失败: \(error.localizedDescription)"
@@ -544,7 +598,7 @@ public final class RouterController: ObservableObject {
         }
 
         let targets = selectableProxies
-            .filter { !$0.isGroup && !$0.isSpecial && !$0.isInfoNode }
+            .filter { !$0.isGroup && !$0.isSpecial && !$0.isInfoNode && !$0.isFromExternalSubscription }
             .map(\.name)
 
         await withTaskGroup(of: (String, Int?).self) { group in
@@ -626,9 +680,9 @@ public final class RouterController: ObservableObject {
         try store.save(data)
     }
 
-    private func patchScriptFileOnly() throws {
-        let dataDir = URL(fileURLWithPath: settings.clashVergeDataDir, isDirectory: true)
-        let scriptJSURL = dataDir.appendingPathComponent("profiles/Script.js")
+    private func patchScriptFileOnlyIfSupported() throws {
+        guard let scriptPath = activeClient.scriptJSPath else { return }
+        let scriptJSURL = URL(fileURLWithPath: scriptPath)
         let originalJS: String
         if FileManager.default.fileExists(atPath: scriptJSURL.path) {
             originalJS = try String(contentsOf: scriptJSURL, encoding: .utf8)
@@ -638,15 +692,15 @@ public final class RouterController: ObservableObject {
         let patchedJS = try ClashConfigPatcher.patchScriptJS(
             original: originalJS,
             rules: rules,
-            bypassLocalAndLAN: settings.bypassLocalAndLAN
+            bypassLocalAndLAN: settings.bypassLocalAndLAN,
+            supportsProcessPathRegex: isMetaKernel
         )
         try patchedJS.write(to: scriptJSURL, atomically: true, encoding: .utf8)
     }
 
-    private func patchClashYAMLOnDiskOnly() throws {
-        let dataDir = URL(fileURLWithPath: settings.clashVergeDataDir, isDirectory: true)
-        let clashYAMLURL = dataDir.appendingPathComponent("clash-verge.yaml")
-        let originalYAML = try String(contentsOf: clashYAMLURL, encoding: .utf8)
+    private func patchActiveYAMLOnDiskOnly() throws {
+        let activeYAMLURL = URL(fileURLWithPath: activeClient.activeConfigPath)
+        let originalYAML = try String(contentsOf: activeYAMLURL, encoding: .utf8)
         let available = Set(proxies.keys.filter { !$0.hasPrefix("AppRouter::") })
         let patchedYAML = try ClashConfigPatcher.patchClashVergeYAML(
             original: originalYAML,
@@ -654,18 +708,10 @@ public final class RouterController: ObservableObject {
             availableProxies: available,
             selectableCandidates: selectableCandidateNames,
             bypassLocalAndLAN: settings.bypassLocalAndLAN,
-            externalProxyBlocks: externalProxyBlocksByName
+            externalProxyBlocks: externalProxyBlocksByName,
+            supportsProcessPathRegex: isMetaKernel
         )
-        try patchedYAML.write(to: clashYAMLURL, atomically: true, encoding: .utf8)
-    }
-
-    private func refreshProfileName() {
-        let profilesURL = URL(fileURLWithPath: settings.clashVergeDataDir, isDirectory: true)
-            .appendingPathComponent("profiles.yaml")
-        if let text = try? String(contentsOf: profilesURL, encoding: .utf8),
-           let name = ClashConfigPatcher.activeProfileName(fromProfilesYAML: text) {
-            activeProfileName = name
-        }
+        try patchedYAML.write(to: activeYAMLURL, atomically: true, encoding: .utf8)
     }
 
     private func requestNotificationPermissionIfBundle() {

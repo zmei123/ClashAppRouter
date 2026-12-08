@@ -17,6 +17,108 @@ public enum AppMatchMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum ClashClientKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case clashVergeRev
+    case mihomoParty
+    case sparkle
+    case clashXMeta
+    case clashXPro
+    case flClash
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动识别 (推荐)"
+        case .clashVergeRev: return "Clash Verge Rev"
+        case .mihomoParty: return "Mihomo Party"
+        case .sparkle: return "Sparkle"
+        case .clashXMeta: return "ClashX Meta"
+        case .clashXPro: return "ClashX Pro / ClashX"
+        case .flClash: return "FlClash"
+        case .custom: return "自定义 Clash / Mihomo 内核"
+        }
+    }
+}
+
+public enum CustomEndpointMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case unixSocket
+    case http
+
+    public var id: String { rawValue }
+    public var displayTitle: String {
+        switch self {
+        case .unixSocket: return "Unix Socket"
+        case .http: return "HTTP Controller (端口 + Secret)"
+        }
+    }
+}
+
+public enum MihomoEndpoint: Codable, Equatable, Hashable, Sendable {
+    case unixSocket(path: String)
+    case http(baseURL: String, secret: String?)
+
+    public var displayDescription: String {
+        switch self {
+        case .unixSocket(let path):
+            return "unix://\(path)"
+        case .http(let baseURL, let secret):
+            let authTag = (secret?.isEmpty == false) ? " (已配置 Secret)" : ""
+            return "\(baseURL)\(authTag)"
+        }
+    }
+}
+
+public struct DetectedClashClient: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { "\(kind.rawValue)::\(dataDir)" }
+    public let kind: ClashClientKind
+    public let displayName: String
+    public let dataDir: String
+    public let activeConfigPath: String
+    public let scriptJSPath: String?
+    public let profilesDir: String?
+    public let profilesRegistryPath: String?
+    public let endpoint: MihomoEndpoint
+    public let isRunning: Bool
+    public let configExists: Bool
+
+    public init(
+        kind: ClashClientKind,
+        displayName: String,
+        dataDir: String,
+        activeConfigPath: String,
+        scriptJSPath: String?,
+        profilesDir: String?,
+        profilesRegistryPath: String?,
+        endpoint: MihomoEndpoint,
+        isRunning: Bool,
+        configExists: Bool
+    ) {
+        self.kind = kind
+        self.displayName = displayName
+        self.dataDir = dataDir
+        self.activeConfigPath = activeConfigPath
+        self.scriptJSPath = scriptJSPath
+        self.profilesDir = profilesDir
+        self.profilesRegistryPath = profilesRegistryPath
+        self.endpoint = endpoint
+        self.isRunning = isRunning
+        self.configExists = configExists
+    }
+}
+
+public struct MihomoVersionInfo: Equatable, Sendable {
+    public let version: String
+    public let isMeta: Bool
+
+    public init(version: String, isMeta: Bool) {
+        self.version = version
+        self.isMeta = isMeta
+    }
+}
+
 public struct AppRouteRule: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var id: String
     public var displayName: String
@@ -128,24 +230,61 @@ public struct AppRouteRule: Identifiable, Codable, Equatable, Hashable, Sendable
 }
 
 public struct AppSettings: Codable, Equatable, Sendable {
+    public var clientKind: ClashClientKind
     public var clashVergeDataDir: String
     public var mihomoSocketPath: String
+    public var customEndpointMode: CustomEndpointMode
+    public var customHTTPBaseURL: String
+    public var customSecret: String
+    public var customActiveConfigPath: String
+    public var customProfilesDir: String
+    public var customScriptJSPath: String
     public var defaultKillSwitchOnMissing: Bool
     public var closeOldConnectionsOnSwitch: Bool
     public var bypassLocalAndLAN: Bool
 
     public init(
+        clientKind: ClashClientKind = .auto,
         clashVergeDataDir: String = AppSettings.defaultClashVergeDataDir,
         mihomoSocketPath: String = "/tmp/verge/verge-mihomo.sock",
+        customEndpointMode: CustomEndpointMode = .http,
+        customHTTPBaseURL: String = "http://127.0.0.1:9090",
+        customSecret: String = "",
+        customActiveConfigPath: String = "",
+        customProfilesDir: String = "",
+        customScriptJSPath: String = "",
         defaultKillSwitchOnMissing: Bool = true,
         closeOldConnectionsOnSwitch: Bool = true,
         bypassLocalAndLAN: Bool = true
     ) {
+        self.clientKind = clientKind
         self.clashVergeDataDir = clashVergeDataDir
         self.mihomoSocketPath = mihomoSocketPath
+        self.customEndpointMode = customEndpointMode
+        self.customHTTPBaseURL = customHTTPBaseURL
+        self.customSecret = customSecret
+        self.customActiveConfigPath = customActiveConfigPath
+        self.customProfilesDir = customProfilesDir
+        self.customScriptJSPath = customScriptJSPath
         self.defaultKillSwitchOnMissing = defaultKillSwitchOnMissing
         self.closeOldConnectionsOnSwitch = closeOldConnectionsOnSwitch
         self.bypassLocalAndLAN = bypassLocalAndLAN
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.clientKind = try c.decodeIfPresent(ClashClientKind.self, forKey: .clientKind) ?? .auto
+        self.clashVergeDataDir = try c.decodeIfPresent(String.self, forKey: .clashVergeDataDir) ?? Self.defaultClashVergeDataDir
+        self.mihomoSocketPath = try c.decodeIfPresent(String.self, forKey: .mihomoSocketPath) ?? "/tmp/verge/verge-mihomo.sock"
+        self.customEndpointMode = try c.decodeIfPresent(CustomEndpointMode.self, forKey: .customEndpointMode) ?? .http
+        self.customHTTPBaseURL = try c.decodeIfPresent(String.self, forKey: .customHTTPBaseURL) ?? "http://127.0.0.1:9090"
+        self.customSecret = try c.decodeIfPresent(String.self, forKey: .customSecret) ?? ""
+        self.customActiveConfigPath = try c.decodeIfPresent(String.self, forKey: .customActiveConfigPath) ?? ""
+        self.customProfilesDir = try c.decodeIfPresent(String.self, forKey: .customProfilesDir) ?? ""
+        self.customScriptJSPath = try c.decodeIfPresent(String.self, forKey: .customScriptJSPath) ?? ""
+        self.defaultKillSwitchOnMissing = try c.decodeIfPresent(Bool.self, forKey: .defaultKillSwitchOnMissing) ?? true
+        self.closeOldConnectionsOnSwitch = try c.decodeIfPresent(Bool.self, forKey: .closeOldConnectionsOnSwitch) ?? true
+        self.bypassLocalAndLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLocalAndLAN) ?? true
     }
 
     public static var defaultClashVergeDataDir: String {

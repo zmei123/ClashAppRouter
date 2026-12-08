@@ -93,14 +93,14 @@ struct MainWindowView: View {
 
             Spacer()
 
-            // Bottom Mihomo & Active Subscription Status Card
-            VStack(alignment: .leading, spacing: 10) {
+            // Bottom Clash Client & Active Subscription Status Card
+            VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(controller.isConnected ? Color(red: 0.12, green: 0.74, blue: 0.40) : Color.red)
                         .frame(width: 7, height: 7)
-                    Text(controller.isConnected ? "Mihomo \(controller.mihomoVersion)" : "未连接内核")
-                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(controller.activeClient.displayName)
+                        .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
                     Spacer()
                     Text(controller.tunEnabled ? "TUN" : "无 TUN")
@@ -115,6 +115,15 @@ struct MainWindowView: View {
                         .foregroundStyle(controller.tunEnabled ? Color(red: 0.08, green: 0.56, blue: 0.28) : .orange)
                         .fixedSize(horizontal: true, vertical: false)
                 }
+
+                Text(
+                    controller.isConnected
+                        ? "\(controller.isMetaKernel ? "Mihomo" : "Clash 旧内核") \(controller.mihomoVersion)"
+                        : "未连接到控制接口"
+                )
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
 
                 Divider()
 
@@ -224,6 +233,20 @@ struct MainWindowView: View {
 
             if !controller.killSwitchedRules.isEmpty {
                 killSwitchAlertBar
+            }
+
+            if controller.isConnected && !controller.isMetaKernel {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("检测到当前为非 Meta 旧版 Clash 内核，已自动降级为 PROCESS-NAME 规则兼容模式（建议升级 Clash Verge Rev / Mihomo Party / ClashX Meta 以获得完整子进程覆盖）。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.09))
             }
 
             Group {
@@ -621,7 +644,7 @@ struct MainWindowView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Clash 订阅与节点库")
                         .font(.system(size: 18, weight: .bold))
-                    Text("已自动读取 Clash Verge Rev 中的全部 \(controller.subscriptions.count) 个订阅，可在任意应用规则中跨订阅选用节点")
+                    Text("已自动读取 \(controller.activeClient.displayName) 中的全部 \(controller.subscriptions.count) 个订阅，可在任意应用规则中跨订阅选用节点")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -888,6 +911,171 @@ struct MainWindowView: View {
 
     private var settingsTabView: some View {
         Form {
+            Section("Clash 客户端兼容与切换") {
+                Picker(
+                    "适配模式",
+                    selection: Binding(
+                        get: { controller.settings.clientKind },
+                        set: { kind in
+                            Task { await controller.switchClientKind(kind) }
+                        }
+                    )
+                ) {
+                    ForEach(ClashClientKind.allCases) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+
+                HStack {
+                    Text("当前生效客户端")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(controller.activeClient.displayName) · \(controller.activeClient.endpoint.displayDescription)")
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                }
+
+                if !controller.detectedClients.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("本机已检测到的 Clash 客户端 (\(controller.detectedClients.count))")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("重新扫描") {
+                                Task { await controller.rescanClients() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        ForEach(controller.detectedClients) { item in
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(item.isRunning ? Color.green : Color.secondary.opacity(0.4))
+                                    .frame(width: 7, height: 7)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 6) {
+                                        Text(item.displayName)
+                                            .font(.subheadline.weight(.medium))
+                                        if item.isRunning {
+                                            Text("运行中")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.green.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(Color(red: 0.08, green: 0.56, blue: 0.28))
+                                        }
+                                        if item.id == controller.activeClient.id {
+                                            Text("当前使用")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
+                                    Text(item.endpoint.displayDescription)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if item.id != controller.activeClient.id {
+                                    Button("切换到此客户端") {
+                                        Task { await controller.switchClientKind(item.kind) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+
+                if controller.settings.clientKind == .custom {
+                    Picker(
+                        "控制接口类型",
+                        selection: Binding(
+                            get: { controller.settings.customEndpointMode },
+                            set: { mode in
+                                var s = controller.settings
+                                s.customEndpointMode = mode
+                                Task { await controller.updateSettings(s, triggerSync: false); await controller.rescanClients() }
+                            }
+                        )
+                    ) {
+                        ForEach(CustomEndpointMode.allCases) { m in
+                            Text(m.displayTitle).tag(m)
+                        }
+                    }
+
+                    if controller.settings.customEndpointMode == .http {
+                        TextField(
+                            "External Controller 地址 (如 http://127.0.0.1:9090)",
+                            text: Binding(
+                                get: { controller.settings.customHTTPBaseURL },
+                                set: { val in
+                                    var s = controller.settings
+                                    s.customHTTPBaseURL = val
+                                    Task { await controller.updateSettings(s, triggerSync: false) }
+                                }
+                            )
+                        )
+                        SecureField(
+                            "Secret (未设置可留空)",
+                            text: Binding(
+                                get: { controller.settings.customSecret },
+                                set: { val in
+                                    var s = controller.settings
+                                    s.customSecret = val
+                                    Task { await controller.updateSettings(s, triggerSync: false) }
+                                }
+                            )
+                        )
+                    } else {
+                        TextField(
+                            "Unix Socket 路径",
+                            text: Binding(
+                                get: { controller.settings.mihomoSocketPath },
+                                set: { val in
+                                    var s = controller.settings
+                                    s.mihomoSocketPath = val
+                                    Task { await controller.updateSettings(s, triggerSync: false) }
+                                }
+                            )
+                        )
+                    }
+
+                    TextField(
+                        "活跃配置 YAML 路径",
+                        text: Binding(
+                            get: { controller.settings.customActiveConfigPath },
+                            set: { val in
+                                var s = controller.settings
+                                s.customActiveConfigPath = val
+                                Task { await controller.updateSettings(s, triggerSync: false) }
+                            }
+                        )
+                    )
+                    TextField(
+                        "订阅目录路径 (可选)",
+                        text: Binding(
+                            get: { controller.settings.customProfilesDir },
+                            set: { val in
+                                var s = controller.settings
+                                s.customProfilesDir = val
+                                Task { await controller.updateSettings(s, triggerSync: false) }
+                            }
+                        )
+                    )
+                    Button("应用自定义连接并检测") {
+                        Task { await controller.rescanClients() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+
             Section("分流与防串号策略") {
                 Toggle(
                     "新规则默认开启断网保护 (节点消失自动切为 REJECT)",
@@ -924,18 +1112,21 @@ struct MainWindowView: View {
                 )
             }
 
-            Section("Clash Verge Rev 集成路径") {
-                LabeledContent("数据目录", value: controller.settings.clashVergeDataDir)
-                LabeledContent("Mihomo Socket", value: controller.settings.mihomoSocketPath)
-                LabeledContent("规则配置保存位置", value: controller.store.storeFileURL.path)
+            Section("当前生效路径") {
+                LabeledContent("配置文件", value: controller.activeClient.activeConfigPath)
+                LabeledContent("控制接口", value: controller.activeClient.endpoint.displayDescription)
+                if let script = controller.activeClient.scriptJSPath {
+                    LabeledContent("持久化覆写脚本", value: script)
+                }
+                LabeledContent("本地规则文件", value: controller.store.storeFileURL.path)
             }
 
             Section("恢复") {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("还原 Clash Verge 原始配置")
+                        Text("还原 \(controller.activeClient.displayName) 原始配置")
                             .font(.subheadline.weight(.medium))
-                        Text("移除所有注入到 clash-verge.yaml 与 profiles/Script.js 的分流区块，并重载 Clash。")
+                        Text("移除所有注入到配置文件中的分流区块，并重载内核。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

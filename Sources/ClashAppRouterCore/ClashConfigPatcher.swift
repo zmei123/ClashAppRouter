@@ -84,20 +84,43 @@ public enum ClashConfigPatcher {
         }
     }
 
-    public static func buildRuleExpression(for rule: AppRouteRule) throws -> String {
+    public static func buildRuleExpression(
+        for rule: AppRouteRule,
+        supportsProcessPathRegex: Bool = true
+    ) throws -> String {
         try validateRule(rule)
         let normalized = AppRouteRule.normalizedMatchValue(rule.matchValue, mode: rule.matchMode)
         switch rule.matchMode {
         case .appBundle:
+            if !supportsProcessPathRegex {
+                let execName = resolveExecutableName(forAppBundlePath: normalized)
+                return "PROCESS-NAME,\(execName),\(rule.groupName)"
+            }
             let base = normalized.hasSuffix("/") ? String(normalized.dropLast()) : normalized
             let pattern = "^\(regexEscape(base))/.*"
             return "PROCESS-PATH-REGEX,\(pattern),\(rule.groupName)"
         case .exactBinary:
+            if !supportsProcessPathRegex {
+                let procName = URL(fileURLWithPath: normalized).lastPathComponent
+                return "PROCESS-NAME,\(procName),\(rule.groupName)"
+            }
             let pattern = "^\(regexEscape(normalized))$"
             return "PROCESS-PATH-REGEX,\(pattern),\(rule.groupName)"
         case .processName:
             return "PROCESS-NAME,\(normalized),\(rule.groupName)"
         }
+    }
+
+    public static func resolveExecutableName(forAppBundlePath appPath: String) -> String {
+        let appURL = URL(fileURLWithPath: appPath)
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        if let data = try? Data(contentsOf: plistURL),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let exec = plist["CFBundleExecutable"] as? String,
+           !exec.isEmpty, !exec.contains(",") {
+            return exec
+        }
+        return appURL.deletingPathExtension().lastPathComponent
     }
 
     public static func buildGroupProxies(
@@ -156,7 +179,8 @@ public enum ClashConfigPatcher {
         availableProxies: Set<String>,
         selectableCandidates: [String],
         bypassLocalAndLAN: Bool,
-        externalProxyBlocks: [String: String] = [:]
+        externalProxyBlocks: [String: String] = [:],
+        supportsProcessPathRegex: Bool = true
     ) throws -> String {
         let stripped = stripClashVergeYAML(original)
         let enabledRules = rules.filter(\.isEnabled)
@@ -209,7 +233,7 @@ public enum ClashConfigPatcher {
             }
         }
         for rule in enabledRules {
-            let expr = try buildRuleExpression(for: rule)
+            let expr = try buildRuleExpression(for: rule, supportsProcessPathRegex: supportsProcessPathRegex)
             ruleLines.append("- \(yamlQuote(expr))")
         }
         ruleLines.append(rulesEndMarker)
@@ -246,7 +270,8 @@ public enum ClashConfigPatcher {
     public static func patchScriptJS(
         original: String,
         rules: [AppRouteRule],
-        bypassLocalAndLAN: Bool
+        bypassLocalAndLAN: Bool,
+        supportsProcessPathRegex: Bool = true
     ) throws -> String {
         let cleanOriginal = stripScriptJS(original)
         let enabledRules = rules.filter(\.isEnabled)
@@ -272,7 +297,7 @@ public enum ClashConfigPatcher {
                 groupName: rule.groupName,
                 targetProxy: rule.targetProxy,
                 killSwitchOnMissing: rule.killSwitchOnMissing,
-                ruleExpr: try buildRuleExpression(for: rule)
+                ruleExpr: try buildRuleExpression(for: rule, supportsProcessPathRegex: supportsProcessPathRegex)
             )
         }
 

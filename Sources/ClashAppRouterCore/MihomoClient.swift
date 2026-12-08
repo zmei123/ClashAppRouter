@@ -1,21 +1,88 @@
 import Foundation
 
 public final class MihomoClient: @unchecked Sendable {
-    public let httpClient: UnixSocketHTTPClient
+    public let endpoint: MihomoEndpoint
+    private let unixClient: UnixSocketHTTPClient?
 
-    public init(socketPath: String = "/tmp/verge/verge-mihomo.sock") {
-        self.httpClient = UnixSocketHTTPClient(socketPath: socketPath)
+    public convenience init(socketPath: String = "/tmp/verge/verge-mihomo.sock") {
+        self.init(endpoint: .unixSocket(path: socketPath))
+    }
+
+    public init(endpoint: MihomoEndpoint) {
+        self.endpoint = endpoint
+        switch endpoint {
+        case .unixSocket(let path):
+            self.unixClient = UnixSocketHTTPClient(socketPath: path)
+        case .http:
+            self.unixClient = nil
+        }
+    }
+
+    private func sendRequest(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil,
+        timeoutSeconds: TimeInterval = 8.0
+    ) async throws -> HTTPResponseData {
+        switch endpoint {
+        case .unixSocket:
+            guard let unixClient else {
+                throw UnixSocketError.invalidResponse("Unix Socket 客户端未初始化")
+            }
+            return try await unixClient.request(
+                method: method,
+                path: path,
+                queryItems: queryItems,
+                body: body,
+                timeoutSeconds: timeoutSeconds
+            )
+
+        case .http(let baseURL, let secret):
+            let target = UnixSocketHTTPClient.buildRequestTarget(path: path, queryItems: queryItems)
+            let normalizedBase = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
+            guard let url = URL(string: "\(normalizedBase)\(target)") else {
+                throw UnixSocketError.invalidResponse("无效的 Controller URL: \(normalizedBase)\(target)")
+            }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
+            req.httpMethod = method
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let secret, !secret.isEmpty {
+                req.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+            }
+            if let body {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = body
+            }
+
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let httpResp = response as? HTTPURLResponse else {
+                throw UnixSocketError.invalidResponse("非 HTTP 响应")
+            }
+            var headers: [String: String] = [:]
+            for (k, v) in httpResp.allHeaderFields {
+                headers[String(describing: k).lowercased()] = String(describing: v)
+            }
+            let finalBody = (httpResp.statusCode == 204 || httpResp.statusCode == 304) ? Data() : data
+            return HTTPResponseData(statusCode: httpResp.statusCode, headers: headers, body: finalBody)
+        }
+    }
+
+    public func getVersionInfo() async throws -> MihomoVersionInfo {
+        let resp = try await sendRequest(method: "GET", path: "/version")
+        try ensureSuccess(resp)
+        let json = try parseJSONObject(resp.body)
+        let version = json["version"] as? String ?? "unknown"
+        let isMeta = (json["meta"] as? Bool) ?? version.lowercased().contains("meta")
+        return MihomoVersionInfo(version: version, isMeta: isMeta)
     }
 
     public func getVersion() async throws -> String {
-        let resp = try await httpClient.request(method: "GET", path: "/version")
-        try ensureSuccess(resp)
-        let json = try parseJSONObject(resp.body)
-        return json["version"] as? String ?? "unknown"
+        try await getVersionInfo().version
     }
 
     public func getConfigs() async throws -> MihomoConfigSummary {
-        let resp = try await httpClient.request(method: "GET", path: "/configs")
+        let resp = try await sendRequest(method: "GET", path: "/configs")
         try ensureSuccess(resp)
         let json = try parseJSONObject(resp.body)
         let tun = json["tun"] as? [String: Any]
@@ -29,7 +96,7 @@ public final class MihomoClient: @unchecked Sendable {
     }
 
     public func getProxies() async throws -> [String: ProxyNode] {
-        let resp = try await httpClient.request(method: "GET", path: "/proxies", timeoutSeconds: 10)
+        let resp = try await sendRequest(method: "GET", path: "/proxies", timeoutSeconds: 10)
         try ensureSuccess(resp)
         let json = try parseJSONObject(resp.body)
         guard let proxiesMap = json["proxies"] as? [String: Any] else {
@@ -62,7 +129,7 @@ public final class MihomoClient: @unchecked Sendable {
     public func selectProxy(group: String, proxy: String) async throws {
         let encodedGroup = UnixSocketHTTPClient.encodePathSegment(group)
         let payload = try JSONSerialization.data(withJSONObject: ["name": proxy])
-        let resp = try await httpClient.request(
+        let resp = try await sendRequest(
             method: "PUT",
             path: "/proxies/\(encodedGroup)",
             body: payload,
@@ -81,7 +148,7 @@ public final class MihomoClient: @unchecked Sendable {
             URLQueryItem(name: "timeout", value: String(timeoutMs)),
             URLQueryItem(name: "url", value: testURL)
         ]
-        let resp = try await httpClient.request(
+        let resp = try await sendRequest(
             method: "GET",
             path: "/proxies/\(encodedProxy)/delay",
             queryItems: query,
@@ -96,7 +163,7 @@ public final class MihomoClient: @unchecked Sendable {
     }
 
     public func getConnections() async throws -> [MihomoConnection] {
-        let resp = try await httpClient.request(method: "GET", path: "/connections", timeoutSeconds: 6)
+        let resp = try await sendRequest(method: "GET", path: "/connections", timeoutSeconds: 6)
         try ensureSuccess(resp)
         let json = try parseJSONObject(resp.body)
         guard let list = json["connections"] as? [[String: Any]] else {
@@ -125,13 +192,13 @@ public final class MihomoClient: @unchecked Sendable {
 
     public func closeConnection(id: String) async throws {
         let encodedID = UnixSocketHTTPClient.encodePathSegment(id)
-        let resp = try await httpClient.request(method: "DELETE", path: "/connections/\(encodedID)", timeoutSeconds: 5)
+        let resp = try await sendRequest(method: "DELETE", path: "/connections/\(encodedID)", timeoutSeconds: 5)
         try ensureSuccess(resp)
     }
 
     public func reloadConfig(path: String) async throws {
         let payload = try JSONSerialization.data(withJSONObject: ["path": path])
-        let resp = try await httpClient.request(
+        let resp = try await sendRequest(
             method: "PUT",
             path: "/configs",
             queryItems: [URLQueryItem(name: "force", value: "true")],

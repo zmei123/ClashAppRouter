@@ -32,6 +32,7 @@ public struct ClashSubscription: Identifiable, Hashable, Sendable {
     public let uid: String
     public let name: String
     public let file: String
+    public let filePath: String
     public let type: String
     public let url: String?
     public let isActiveInClash: Bool
@@ -66,14 +67,35 @@ public struct ClashSubscription: Identifiable, Hashable, Sendable {
 }
 
 public enum SubscriptionLoader {
+    public static func loadAllSubscriptions(for client: DetectedClashClient) -> [ClashSubscription] {
+        switch client.kind {
+        case .clashVergeRev:
+            let subs = loadClashVergeSubscriptions(clashVergeDataDir: client.dataDir)
+            if !subs.isEmpty { return subs }
+        case .mihomoParty, .sparkle:
+            let subs = loadMihomoPartySubscriptions(dataDir: client.dataDir)
+            if !subs.isEmpty { return subs }
+        default:
+            break
+        }
+
+        // Generic YAML directory scanner (ClashX Meta / ClashX Pro / FlClash / Custom / fallback)
+        let scanDir = client.profilesDir ?? client.dataDir
+        return loadDirectorySubscriptions(directory: scanDir, activeConfigPath: client.activeConfigPath)
+    }
+
     public static func loadAllSubscriptions(clashVergeDataDir: String) -> [ClashSubscription] {
+        loadClashVergeSubscriptions(clashVergeDataDir: clashVergeDataDir)
+    }
+
+    public static func loadClashVergeSubscriptions(clashVergeDataDir: String) -> [ClashSubscription] {
         let baseURL = URL(fileURLWithPath: clashVergeDataDir, isDirectory: true)
         let profilesYAMLURL = baseURL.appendingPathComponent("profiles.yaml")
         guard let yamlText = try? String(contentsOf: profilesYAMLURL, encoding: .utf8) else {
             return []
         }
 
-        let parsed = parseProfilesYAML(yamlText)
+        let parsed = parseProfilesRegistryYAML(yamlText, idKey: "uid")
         let profilesDir = baseURL.appendingPathComponent("profiles", isDirectory: true)
 
         return parsed.items.compactMap { item in
@@ -81,20 +103,12 @@ public enum SubscriptionLoader {
                   !item.file.isEmpty else { return nil }
             let fileURL = profilesDir.appendingPathComponent(item.file)
             let displayName = item.name.isEmpty ? item.uid : item.name
-            let nodes: [SubscriptionProxyEntry]
-            if let fileText = try? String(contentsOf: fileURL, encoding: .utf8) {
-                nodes = parseProxiesFromYAML(
-                    fileText,
-                    subscriptionUID: item.uid,
-                    subscriptionName: displayName
-                )
-            } else {
-                nodes = []
-            }
+            let nodes = parseFileNodes(at: fileURL, subscriptionUID: item.uid, subscriptionName: displayName)
             return ClashSubscription(
                 uid: item.uid,
                 name: displayName,
                 file: item.file,
+                filePath: fileURL.path,
                 type: item.type,
                 url: item.url.isEmpty ? nil : item.url,
                 isActiveInClash: item.uid == parsed.currentUID,
@@ -111,6 +125,129 @@ public enum SubscriptionLoader {
         }
     }
 
+    public static func loadMihomoPartySubscriptions(dataDir: String) -> [ClashSubscription] {
+        let baseURL = URL(fileURLWithPath: dataDir, isDirectory: true)
+        let registryURL = baseURL.appendingPathComponent("profile.yaml")
+        guard let yamlText = try? String(contentsOf: registryURL, encoding: .utf8) else {
+            return []
+        }
+
+        let parsed = parseProfilesRegistryYAML(yamlText, idKey: "id")
+        let profilesDir = baseURL.appendingPathComponent("profiles", isDirectory: true)
+
+        return parsed.items.compactMap { item in
+            guard !item.uid.isEmpty else { return nil }
+            let fileName = item.file.isEmpty ? "\(item.uid).yaml" : item.file
+            let fileURL = profilesDir.appendingPathComponent(fileName)
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+            let displayName = item.name.isEmpty ? item.uid : item.name
+            let nodes = parseFileNodes(at: fileURL, subscriptionUID: item.uid, subscriptionName: displayName)
+            return ClashSubscription(
+                uid: item.uid,
+                name: displayName,
+                file: fileName,
+                filePath: fileURL.path,
+                type: item.type.isEmpty ? (item.url.isEmpty ? "local" : "remote") : item.type,
+                url: item.url.isEmpty ? nil : item.url,
+                isActiveInClash: item.uid == parsed.currentUID,
+                uploadBytes: item.upload,
+                downloadBytes: item.download,
+                totalBytes: item.total,
+                expireTimestamp: item.expire,
+                nodes: nodes
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.isActiveInClash != rhs.isActiveInClash { return lhs.isActiveInClash }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    public static func loadDirectorySubscriptions(directory: String, activeConfigPath: String) -> [ClashSubscription] {
+        let fm = FileManager.default
+        let dirURL = URL(fileURLWithPath: directory, isDirectory: true)
+        var candidateURLs: [URL] = []
+        var seenPaths: Set<String> = []
+
+        if let items = try? fm.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in items {
+                let ext = url.pathExtension.lowercased()
+                guard ext == "yaml" || ext == "yml" else { continue }
+                let lowerName = url.lastPathComponent.lowercased()
+                let ignored: Set<String> = [
+                    "profiles.yaml", "profile.yaml", "verge.yaml", "dns_config.yaml",
+                    "merge.yaml", "clash-verge-check.yaml", "mihomo.yaml"
+                ]
+                if ignored.contains(lowerName) { continue }
+                let resolved = url.resolvingSymlinksInPath().path
+                if !seenPaths.contains(resolved) {
+                    seenPaths.insert(resolved)
+                    candidateURLs.append(url)
+                }
+            }
+        }
+
+        // Always include activeConfigPath if it wasn't inside scan directory
+        if fm.fileExists(atPath: activeConfigPath) {
+            let activeURL = URL(fileURLWithPath: activeConfigPath)
+            let resolved = activeURL.resolvingSymlinksInPath().path
+            if !seenPaths.contains(resolved) {
+                seenPaths.insert(resolved)
+                candidateURLs.insert(activeURL, at: 0)
+            }
+        }
+
+        let resolvedActive = URL(fileURLWithPath: activeConfigPath).resolvingSymlinksInPath().path
+        var results: [ClashSubscription] = []
+        for url in candidateURLs {
+            let displayName = url.deletingPathExtension().lastPathComponent
+            let uid = url.lastPathComponent
+            let nodes = parseFileNodes(at: url, subscriptionUID: uid, subscriptionName: displayName)
+            guard !nodes.isEmpty else { continue }
+            let isActive = url.resolvingSymlinksInPath().path == resolvedActive
+            results.append(
+                ClashSubscription(
+                    uid: uid,
+                    name: displayName,
+                    file: url.lastPathComponent,
+                    filePath: url.path,
+                    type: "local",
+                    url: nil,
+                    isActiveInClash: isActive,
+                    uploadBytes: 0,
+                    downloadBytes: 0,
+                    totalBytes: 0,
+                    expireTimestamp: 0,
+                    nodes: nodes
+                )
+            )
+        }
+
+        return results.sorted { lhs, rhs in
+            if lhs.isActiveInClash != rhs.isActiveInClash { return lhs.isActiveInClash }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private static func parseFileNodes(
+        at fileURL: URL,
+        subscriptionUID: String,
+        subscriptionName: String
+    ) -> [SubscriptionProxyEntry] {
+        guard let fileText = try? String(contentsOf: fileURL, encoding: .utf8) else {
+            return []
+        }
+        return parseProxiesFromYAML(
+            fileText,
+            subscriptionUID: subscriptionUID,
+            subscriptionName: subscriptionName
+        )
+    }
+
     struct RawProfileItem {
         var uid: String = ""
         var type: String = ""
@@ -123,12 +260,14 @@ public enum SubscriptionLoader {
         var expire: Int64 = 0
     }
 
-    static func parseProfilesYAML(_ yaml: String) -> (currentUID: String?, items: [RawProfileItem]) {
+    static func parseProfilesRegistryYAML(_ yaml: String, idKey: String) -> (currentUID: String?, items: [RawProfileItem]) {
         let lines = yaml.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var currentUID: String?
         var items: [RawProfileItem] = []
         var current: RawProfileItem?
         var inExtra = false
+        var extraIndent = 0
+        let idPrefix = "- \(idKey):"
 
         for line in lines {
             if !line.hasPrefix(" "), !line.hasPrefix("\t") {
@@ -140,10 +279,12 @@ public enum SubscriptionLoader {
             }
 
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("- uid:") {
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+
+            if trimmed.hasPrefix(idPrefix) {
                 if let item = current { items.append(item) }
                 var next = RawProfileItem()
-                next.uid = unquote(String(trimmed.dropFirst("- uid:".count)))
+                next.uid = unquote(String(trimmed.dropFirst(idPrefix.count)))
                 current = next
                 inExtra = false
                 continue
@@ -152,9 +293,25 @@ public enum SubscriptionLoader {
             guard var item = current else { continue }
             let indent = line.prefix(while: { $0 == " " }).count
 
-            if indent == 2 {
-                inExtra = (trimmed == "extra:")
-                if trimmed.hasPrefix("type:") {
+            if inExtra && indent <= extraIndent {
+                inExtra = false
+            }
+
+            if inExtra {
+                if trimmed.hasPrefix("upload:") {
+                    item.upload = Int64(unquote(String(trimmed.dropFirst("upload:".count)))) ?? 0
+                } else if trimmed.hasPrefix("download:") {
+                    item.download = Int64(unquote(String(trimmed.dropFirst("download:".count)))) ?? 0
+                } else if trimmed.hasPrefix("total:") {
+                    item.total = Int64(unquote(String(trimmed.dropFirst("total:".count)))) ?? 0
+                } else if trimmed.hasPrefix("expire:") {
+                    item.expire = Int64(unquote(String(trimmed.dropFirst("expire:".count)))) ?? 0
+                }
+            } else {
+                if trimmed == "extra:" {
+                    inExtra = true
+                    extraIndent = indent
+                } else if trimmed.hasPrefix("type:") {
                     item.type = unquote(String(trimmed.dropFirst("type:".count)))
                 } else if trimmed.hasPrefix("name:") {
                     let val = unquote(String(trimmed.dropFirst("name:".count)))
@@ -164,16 +321,6 @@ public enum SubscriptionLoader {
                 } else if trimmed.hasPrefix("url:") {
                     let val = unquote(String(trimmed.dropFirst("url:".count)))
                     item.url = (val == "null") ? "" : val
-                }
-            } else if inExtra && indent >= 4 {
-                if trimmed.hasPrefix("upload:") {
-                    item.upload = Int64(unquote(String(trimmed.dropFirst("upload:".count)))) ?? 0
-                } else if trimmed.hasPrefix("download:") {
-                    item.download = Int64(unquote(String(trimmed.dropFirst("download:".count)))) ?? 0
-                } else if trimmed.hasPrefix("total:") {
-                    item.total = Int64(unquote(String(trimmed.dropFirst("total:".count)))) ?? 0
-                } else if trimmed.hasPrefix("expire:") {
-                    item.expire = Int64(unquote(String(trimmed.dropFirst("expire:".count)))) ?? 0
                 }
             }
             current = item
@@ -206,7 +353,6 @@ public enum SubscriptionLoader {
                 idx += 1
                 continue
             }
-            // Reached next top-level section
             if !line.hasPrefix(" ") && !line.hasPrefix("\t") && !trimmed.hasPrefix("-") {
                 break
             }
@@ -214,8 +360,7 @@ public enum SubscriptionLoader {
             if trimmed.hasPrefix("- ") {
                 let itemIndent = line.prefix(while: { $0 == " " }).count
                 if trimmed.hasPrefix("- {") {
-                    // Single-line flow mapping: `- { name: '...', type: ss, ... }`
-                    let normalized = String(trimmed) // strip leading indent to `- { ... }`
+                    let normalized = String(trimmed)
                     if let name = extractFlowField("name", from: normalized) {
                         let type = extractFlowField("type", from: normalized) ?? "Proxy"
                         entries.append(
@@ -230,7 +375,6 @@ public enum SubscriptionLoader {
                     }
                     idx += 1
                 } else {
-                    // Multi-line block mapping: `- name: ... \n  type: ...`
                     var blockLines: [String] = [String(line.dropFirst(itemIndent))]
                     var j = idx + 1
                     while j < lines.count {
@@ -271,8 +415,7 @@ public enum SubscriptionLoader {
     }
 
     public static func refreshRemoteSubscription(
-        _ subscription: ClashSubscription,
-        clashVergeDataDir: String
+        _ subscription: ClashSubscription
     ) async throws -> Int {
         guard let urlStr = subscription.url, let url = URL(string: urlStr) else {
             throw NSError(
@@ -318,9 +461,7 @@ public enum SubscriptionLoader {
             )
         }
 
-        let fileURL = URL(fileURLWithPath: clashVergeDataDir, isDirectory: true)
-            .appendingPathComponent("profiles", isDirectory: true)
-            .appendingPathComponent(subscription.file)
+        let fileURL = URL(fileURLWithPath: subscription.filePath)
         try text.write(to: fileURL, atomically: true, encoding: .utf8)
         return parsedNodes.count
     }

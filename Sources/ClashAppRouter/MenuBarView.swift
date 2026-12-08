@@ -101,8 +101,8 @@ struct MenuBarView: View {
                 }
                 Text(
                     controller.isConnected
-                        ? "\(controller.activeProfileName) (\(controller.subscriptions.count) 订阅) · TUN \(controller.tunEnabled ? "开启" : "未开启")"
-                        : "未连接 Mihomo"
+                        ? "\(controller.activeClient.displayName) · \(controller.activeProfileName) (\(controller.subscriptions.count) 订阅)"
+                        : "未连接 \(controller.activeClient.displayName)"
                 )
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
