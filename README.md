@@ -1,6 +1,21 @@
 # ClashAppRouter
 
+[![Latest Release](https://img.shields.io/github/v/release/zmei123/ClashAppRouter?style=flat-square&label=Release)](https://github.com/zmei123/ClashAppRouter/releases/latest)
+[![Platform](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-0A84FF?style=flat-square)](https://github.com/zmei123/ClashAppRouter/releases/latest)
+
 一款轻量级 **macOS 原生 SwiftUI 按应用独立代理分流工具**，直接复用本机已有的 Clash / Mihomo 订阅与内核，让你无需开启全局代理，即可为每个桌面应用或 CLI 命令行工具绑定指定国家/地区节点（非常适合同时使用多个不同国家/地区 AI 账号的场景）。
+
+## 下载与安装
+
+前往 **[GitHub Releases 最新版本页面](https://github.com/zmei123/ClashAppRouter/releases/latest)** 下载预编译好的 macOS 安装包（也可查看 [全部历史版本](https://github.com/zmei123/ClashAppRouter/releases)）：
+
+- **DMG 安装包（推荐）**：下载 `ClashAppRouter-x.y.z-arm64.dmg`，双击打开后将 `ClashAppRouter.app` 拖入 `Applications` 文件夹即可。
+- **PKG 安装包**：下载 `ClashAppRouter-x.y.z-arm64.pkg`，双击按安装向导一步步安装到 `/Applications`。
+
+> **首次打开说明**：由于开源自签名应用未经过 Apple 公证，首次打开如遇到 macOS 安全提示，可右键点击应用选择「打开」，或在终端运行：
+> ```zsh
+> xattr -cr /Applications/ClashAppRouter.app
+> ```
 
 ## 核心特性
 
@@ -26,12 +41,10 @@
 
 ## 本地构建与打包
 
-环境要求：macOS 13+，Apple Command Line Tools（Swift 5.9+）。
+环境要求：macOS 13+，Apple Command Line Tools / Xcode（Swift 5.9+）。
 
 ```zsh
 # 1. 运行单元测试
-DEVELOPER_DIR=/Library/Developer/CommandLineTools \
-SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk \
 swift test
 
 # 2. 构建并签名 ClashAppRouter.app（含自动生成 AppIcon.icns）

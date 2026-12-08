@@ -1,0 +1,90 @@
+name: Build & Publish macOS Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build macOS Installer & Publish Release
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect version
+        id: meta
+        shell: zsh
+        run: |
+          VERSION=$(grep -E '^VERSION=' scripts/build_installer.sh | head -n 1 | cut -d'"' -f2)
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip if release already exists on branch push
+        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') && steps.meta.outputs.exists == 'true'
+        run: echo "Release ${{ steps.meta.outputs.tag }} already published; skipping."
+
+      - name: Run unit tests
+        if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/') || steps.meta.outputs.exists == 'false'
+        shell: zsh
+        run: swift test
+
+      - name: Build ClashAppRouter.app and installers (.dmg & .pkg)
+        if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/') || steps.meta.outputs.exists == 'false'
+        shell: zsh
+        run: |
+          chmod +x scripts/build_app.sh scripts/build_installer.sh
+          ./scripts/build_app.sh
+          ./scripts/build_installer.sh
+          cd dist
+          shasum -a 256 ClashAppRouter-*.dmg ClashAppRouter-*.pkg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/') || steps.meta.outputs.exists == 'false'
+        shell: zsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          cat <<EOF | sed 's/^          //' > /tmp/release_notes.md
+          ## ClashAppRouter ${TAG} (macOS Apple Silicon)
+
+          ### 本次更新亮点
+          - **修复重复策略组报错**：在 Clash Verge Rev 重新序列化并移除 YAML 注释后，按结构精准去重清理旧的 \`AppRouter::\` 策略组、规则与跨订阅注入节点，解决同步时报 \`400 duplicate group name\` 的问题。
+          - **主流 Clash 客户端全适配**：支持 Clash Verge Rev、Mihomo Party、Sparkle、ClashX Meta、ClashX Pro / ClashX（自动降级旧内核 \`PROCESS-NAME\`）、FlClash 及自定义 Mihomo/Clash 内核。
+          - **多订阅聚合与跨订阅混用**：自动读取本机全部订阅与流量进度，支持一键远程刷新和跨订阅节点混选。
+          - **原生 Menu Bar 状态栏**：关闭主窗口驻留后台，顶部菜单栏随时切换国家节点，内置 Kill Switch 断网保护。
+
+          ### 安装说明
+          - **推荐方式（DMG）**：下载 \`ClashAppRouter-${VERSION}-arm64.dmg\`，双击挂载后将 \`ClashAppRouter.app\` 拖入 \`Applications\` 文件夹。
+          - **向导方式（PKG）**：下载 \`ClashAppRouter-${VERSION}-arm64.pkg\`，双击按引导安装到 \`/Applications\`。
+          - **首次打开提示**：本项目为开源自签名应用，如 macOS 拦截提示“无法验证开发者”，可在终端执行 \`xattr -cr /Applications/ClashAppRouter.app\` 或右键点击应用选择「打开」。
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/ClashAppRouter-*.dmg dist/ClashAppRouter-*.pkg dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" \
+              dist/ClashAppRouter-*.dmg \
+              dist/ClashAppRouter-*.pkg \
+              dist/SHA256SUMS.txt \
+              --title "ClashAppRouter ${TAG}" \
+              --notes-file /tmp/release_notes.md
+          fi
