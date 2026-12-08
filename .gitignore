@@ -1,5 +1,6 @@
 .build/
 build/
 dist/
+promo/
 .DS_Store
 *.swp
